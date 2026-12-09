@@ -15,7 +15,7 @@ use crate::changes::{ChangesPanel, PanelRequest};
 use crate::config::{Agent, Config, SavedTab, Workspace, WorktreeInfo, default_approval_patterns, default_working_patterns};
 use crate::git;
 use crate::notify;
-use crate::pr::{self, PrRef, PreparedReview, ReviewAgent};
+use crate::pr::{self, PrRef};
 use crate::term::session::{SpawnOptions, TermSession, display_dir};
 use crate::term::view::{self, ViewOptions, ViewState};
 use crate::theme;
@@ -51,17 +51,13 @@ pub struct Tab {
 #[derive(Clone)]
 pub struct ReviewTab {
     pub pr: PrRef,
-    pub report: PathBuf,
-    pub notified: bool,
-    checked: Option<Instant>,
 }
 
+/// Claude está creando la arquitectura de Copilot; cuando exista la skill se lanza la revisión.
 #[derive(Clone)]
 struct Handoff {
     pr: PrRef,
     repo_root: PathBuf,
-    prepared: PreparedReview,
-    target: String,
 }
 
 struct PrDialog {
@@ -72,12 +68,8 @@ struct PrDialog {
     candidates: Vec<PathBuf>,
     repo: Option<PathBuf>,
     loaded_repo: Option<PathBuf>,
-    agents: Vec<ReviewAgent>,
-    agent: Option<String>,
-    source_branch: String,
-    target: String,
-    use_worktree: bool,
-    prepare_job: Option<git::Job<Result<PreparedReview, String>>>,
+    /// SKILL.md de la skill de revisión, si el proyecto la tiene.
+    skill: Option<PathBuf>,
     error: Option<String>,
 }
 
@@ -260,7 +252,6 @@ enum Action {
     /// Mueve la pestaña `from` a la posición `to`.
     MoveTab { from: usize, to: usize },
     ReviewPr,
-    OpenReport(usize),
     MergeWorktree(WorktreeInfo),
     RemoveWorktree(WorktreeInfo),
     PickFolder { agent: Option<String> },
@@ -857,23 +848,6 @@ impl App {
                 }
             }
             Action::ReviewPr => self.open_pr_dialog(),
-            Action::OpenReport(i) => {
-                if let Some(t) = self.tabs.get_mut(i)
-                    && let Some(r) = &t.review
-                {
-                    let report = r.report.clone();
-                    t.show_changes = true;
-                    self.active = i;
-                    if report.is_file() {
-                        self.changes.open_in_editor(report);
-                    } else {
-                        self.error = Some(format!(
-                            "Aún no existe {}. Si el agente del proyecto guarda el informe en otra ruta, búscalo ahí.",
-                            display_dir(&report)
-                        ));
-                    }
-                }
-            }
             Action::MoveTab { from, to } => {
                 if from < self.tabs.len() && from != to {
                     let active_id = self.tabs.get(self.active).map(|t| t.id);
@@ -1182,8 +1156,10 @@ impl App {
                         self.pending_actions.push(Action::OpenInCode(i));
                         ui.close();
                     }
-                    if tab.review.is_some() && ui.button("📄 Abrir informe de la PR").clicked() {
-                        self.pending_actions.push(Action::OpenReport(i));
+                    if let Some(r) = &tab.review
+                        && ui.button(format!("🌐 Abrir la PR #{} en el navegador", r.pr.id)).clicked()
+                    {
+                        crate::changes::open_external(std::path::Path::new(&r.pr.url));
                         ui.close();
                     }
                     ui.horizontal(|ui| {
@@ -2103,18 +2079,14 @@ impl App {
             candidates: vec![],
             repo: None,
             loaded_repo: None,
-            agents: vec![],
-            agent: None,
-            source_branch: String::new(),
-            target: String::new(),
-            use_worktree: true,
-            prepare_job: None,
+            skill: None,
             error: None,
         });
     }
 
     fn pr_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.pr_dialog.take() else { return };
+        let skill_name = self.cfg.review_skill.trim().to_string();
         // Interpretar la URL y buscar el repo en local.
         d.pr = pr::parse_pr_url(&d.url);
         if let Some(p) = d.pr.clone()
@@ -2139,48 +2111,19 @@ impl App {
         }
         if d.repo != d.loaded_repo {
             d.loaded_repo = d.repo.clone();
-            if let Some(r) = &d.repo {
-                d.agents = pr::find_review_agents(r);
-                d.agent = d
-                    .agents
-                    .iter()
-                    .find(|a| a.id == "pr-reviewer")
-                    .or(d.agents.first())
-                    .map(|a| a.id.clone());
-                d.target = pr::default_branch(r).unwrap_or_else(|| "main".into());
-            } else {
-                d.agents.clear();
-                d.agent = None;
-            }
-        }
-        // ¿Terminó la descarga de la PR?
-        let mut started: Option<PreparedReview> = None;
-        if let Some(job) = &d.prepare_job
-            && let Some(res) = job.poll()
-        {
-            d.prepare_job = None;
-            match res {
-                Some(Ok(p)) => started = Some(p),
-                Some(Err(e)) => d.error = Some(e),
-                None => d.error = Some("La preparación falló".into()),
-            }
-        }
-        if let Some(prep) = started {
-            self.start_review(ctx, &d, prep);
-            return; // diálogo cerrado
+            d.skill = d.repo.as_ref().and_then(|r| pr::find_review_skill(r, &skill_name));
         }
 
         let mut close = false;
         let mut start = false;
         let mut clone_repo = false;
-        let busy = d.prepare_job.is_some();
         egui::Modal::new(egui::Id::unique("pr_dialog")).show(ctx, |ui| {
             ui.set_width(560.0);
             ui.label(RichText::new("🔍 Revisar pull request").strong().size(16.0));
             ui.add_space(4.0);
             let r = ui.add(
                 egui::TextEdit::singleline(&mut d.url)
-                    .hint_text("Pega la URL de la PR (GitHub, Bitbucket, GitLab o Azure DevOps)")
+                    .hint_text("Pega la URL de la PR (Bitbucket, GitHub, GitLab o Azure DevOps)")
                     .desired_width(f32::INFINITY),
             );
             if d.url.is_empty() {
@@ -2203,7 +2146,6 @@ impl App {
             );
             ui.add_space(6.0);
 
-            // Repositorio local
             ui.horizontal(|ui| {
                 ui.label("Repositorio local");
                 if d.search_job.is_some() {
@@ -2251,67 +2193,59 @@ impl App {
             });
 
             if d.repo.is_some() {
-                ui.add_space(6.0);
-                egui::Grid::new("pr_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    if p.fetch_ref().is_none() {
-                        ui.label("Rama de la PR");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.source_branch)
-                                .hint_text("feature/… (la ves en la página de la PR)")
-                                .desired_width(300.0),
-                        );
-                        ui.end_row();
-                    }
-                    ui.label("Rama destino");
-                    ui.add(egui::TextEdit::singleline(&mut d.target).desired_width(300.0));
-                    ui.end_row();
-                    ui.label("Agente revisor");
-                    if d.agents.is_empty() {
+                ui.add_space(8.0);
+                match &d.skill {
+                    Some(_) => {
                         ui.label(
-                            RichText::new("Este proyecto no tiene uno")
-                                .color(theme::STATUS_APPROVAL),
+                            RichText::new(format!("✓ El proyecto tiene la skill «{skill_name}»"))
+                                .color(theme::STATUS_DONE)
+                                .strong(),
                         );
-                    } else {
-                        let sel = d.agent.clone().unwrap_or_default();
-                        egui::ComboBox::from_id_salt("pr_agent").selected_text(&sel).width(300.0).show_ui(ui, |ui| {
-                            for a in d.agents.clone() {
-                                let label = if a.description.is_empty() { a.id.clone() } else { format!("{} — {}", a.id, a.description) };
-                                ui.selectable_value(&mut d.agent, Some(a.id.clone()), label);
-                            }
-                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "{} se abrirá en el proyecto y lanzará  {}",
+                                self.cfg.review_agent,
+                                pr::skill_invocation(&self.cfg.review_command_template, &skill_name, &p)
+                            ))
+                            .color(theme::MUTED)
+                            .size(12.5),
+                        );
                     }
-                    ui.end_row();
-                });
-                ui.checkbox(&mut d.use_worktree, "Revisar en un worktree aparte (no toca tu copia de trabajo)");
-                ui.add_space(4.0);
-                let note = if d.agents.is_empty() {
-                    format!(
-                        "{} creará el agente revisor (.github/agents/pr-reviewer.agent.md) y sus skills en tu copia del repo. \
-                         Cuando termine, {} hará la revisión con él.",
-                        self.cfg.bootstrap_agent, self.cfg.review_agent
-                    )
-                } else {
-                    format!("{} revisará la PR con el agente «{}».", self.cfg.review_agent, d.agent.clone().unwrap_or_default())
-                };
-                ui.label(RichText::new(note).color(theme::MUTED).size(12.0));
-                ui.label(
-                    RichText::new("Antes de comentar nada en la PR generará un informe local y esperará tu confirmación.")
-                        .color(theme::MUTED)
-                        .size(12.0),
-                );
+                    None => {
+                        ui.label(
+                            RichText::new(format!("✗ El proyecto no tiene la skill «{skill_name}»"))
+                                .color(theme::STATUS_APPROVAL)
+                                .strong(),
+                        );
+                        let reference = &self.cfg.review_reference_repo;
+                        let ref_txt = if reference.is_dir() {
+                            format!("tomando {} como referencia", display_dir(reference))
+                        } else {
+                            format!("(no encuentro el proyecto de referencia {}; ajústalo en Ajustes)", display_dir(reference))
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} creará los agentes, instructions y skills del proyecto {ref_txt}, adaptados a su versión \
+                                 de Angular y su lógica. Cuando termine, {} lanzará {}.",
+                                self.cfg.bootstrap_agent,
+                                self.cfg.review_agent,
+                                pr::skill_invocation(&self.cfg.review_command_template, &skill_name, &p)
+                            ))
+                            .color(theme::MUTED)
+                            .size(12.5),
+                        );
+                    }
+                }
             }
             if let Some(e) = &d.error {
                 ui.colored_label(theme::STATUS_EXITED, e);
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let can = d.repo.is_some() && !busy && (p.fetch_ref().is_some() || !d.source_branch.trim().is_empty());
-                if ui.add_enabled(can, egui::Button::new(RichText::new("Empezar revisión").strong())).clicked() {
+                if ui.add_enabled(d.repo.is_some(), egui::Button::new(RichText::new("Empezar revisión").strong())).clicked()
+                    || (d.repo.is_some() && ui.input(|i| i.key_pressed(Key::Enter)))
+                {
                     start = true;
-                }
-                if busy {
-                    ui.spinner();
-                    ui.label(RichText::new("Descargando la PR…").color(theme::MUTED));
                 }
                 if ui.button("Cancelar").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
                     close = true;
@@ -2333,61 +2267,57 @@ impl App {
             }
             d.error = Some("Clonando en una pestaña nueva. Cuando termine, pulsa «Buscar otra vez».".into());
         }
-        if start
-            && let (Some(p), Some(repo)) = (d.pr.clone(), d.repo.clone())
-        {
-            d.error = None;
-            let src = (!d.source_branch.trim().is_empty()).then(|| d.source_branch.trim().to_string());
-            let target = d.target.trim().to_string();
-            let wt = d.use_worktree;
-            d.prepare_job = Some(git::Job::spawn(ctx, move || pr::prepare_review(&repo, &p, src.as_deref(), &target, wt)));
+        if start && let (Some(p), Some(repo)) = (d.pr.clone(), d.repo.clone()) {
+            match d.skill {
+                Some(_) => self.launch_copilot_review(ctx, &p, &repo),
+                None => self.launch_bootstrap(ctx, &p, &repo),
+            }
+            return; // diálogo cerrado
         }
         self.pr_dialog = Some(d);
     }
 
-    /// Abre la pestaña de revisión (Copilot) o, si no hay agente, la de Claude que lo crea.
-    fn start_review(&mut self, ctx: &egui::Context, d: &PrDialog, prep: PreparedReview) {
-        let (Some(p), Some(repo)) = (d.pr.clone(), d.repo.clone()) else { return };
-        let target = d.target.trim().to_string();
-        match d.agent.clone() {
-            Some(agent_id) => self.launch_copilot_review(ctx, &p, &agent_id, &prep, &target),
-            None => {
-                let claude = self.agent_cmd_or(&self.cfg.bootstrap_agent.clone(), "claude");
-                // La instrucción va en una variable de entorno: así no se ve escrita entera en la terminal.
-                let cmd = format!("{claude} \"$MULTIWORKIA_PROMPT\"");
-                let env = vec![("MULTIWORKIA_PROMPT".to_string(), pr::bootstrap_prompt(&p, &prep.report))];
-                self.spawn(ctx, Launch {
-                    cwd: repo.clone(),
-                    agent: self.agent(&self.cfg.bootstrap_agent).map(|a| a.name.clone()),
-                    title: Some(format!("Crear revisor · {}", p.repo)),
-                    command: Some(cmd),
-                    env,
-                    handoff: Some(Handoff { pr: p, repo_root: repo, prepared: prep, target }),
-                    ..Default::default()
-                });
-            }
-        }
-    }
-
-    fn launch_copilot_review(&mut self, ctx: &egui::Context, p: &PrRef, agent_id: &str, prep: &PreparedReview, target: &str) {
+    /// Copilot en el proyecto, lanzando la skill de revisión con el ID de la PR.
+    fn launch_copilot_review(&mut self, ctx: &egui::Context, p: &PrRef, repo: &std::path::Path) {
         let copilot = self.agent_cmd_or(&self.cfg.review_agent.clone(), "copilot");
-        let prompt = pr::review_prompt(p, target, prep.worktree.is_some(), &prep.report);
-        let cmd = format!("{copilot} --agent {} -i \"$MULTIWORKIA_PROMPT\"", pr::quote(agent_id));
+        let skill = self.cfg.review_skill.trim().to_string();
         self.spawn(ctx, Launch {
-            cwd: prep.dir.clone(),
+            cwd: repo.to_path_buf(),
             agent: self.agent(&self.cfg.review_agent).map(|a| a.name.clone()),
             title: Some(format!("PR #{} · {}", p.id, p.repo)),
-            command: Some(cmd),
-            env: vec![("MULTIWORKIA_PROMPT".to_string(), prompt)],
-            worktrees: prep.worktree.clone().into_iter().collect(),
-            review: Some(ReviewTab { pr: p.clone(), report: prep.report.clone(), notified: false, checked: None }),
+            command: Some(format!("{copilot} -i \"$MULTIWORKIA_PROMPT\"")),
+            env: vec![("MULTIWORKIA_PROMPT".to_string(), pr::skill_invocation(&self.cfg.review_command_template, &skill, p))],
+            review: Some(ReviewTab { pr: p.clone() }),
             ..Default::default()
         });
     }
 
-    /// Relevo Claude → Copilot y aviso de informe listo. Se llama desde `tick`.
+    /// Claude crea la arquitectura de Copilot (con la skill de revisión) y luego se pasa a Copilot.
+    fn launch_bootstrap(&mut self, ctx: &egui::Context, p: &PrRef, repo: &std::path::Path) {
+        let claude = self.agent_cmd_or(&self.cfg.bootstrap_agent.clone(), "claude");
+        let reference = Some(self.cfg.review_reference_repo.clone()).filter(|r| r.is_dir() && r != repo);
+        let mut cmd = claude;
+        if let Some(r) = &reference {
+            // Para que Claude pueda leer el proyecto de referencia.
+            cmd.push_str(&format!(" --add-dir {}", shell_quote(r)));
+        }
+        cmd.push_str(" \"$MULTIWORKIA_PROMPT\"");
+        let prompt = pr::bootstrap_prompt(p, self.cfg.review_skill.trim(), reference.as_deref());
+        self.spawn(ctx, Launch {
+            cwd: repo.to_path_buf(),
+            agent: self.agent(&self.cfg.bootstrap_agent).map(|a| a.name.clone()),
+            title: Some(format!("Arquitectura Copilot · {}", p.repo)),
+            command: Some(cmd),
+            env: vec![("MULTIWORKIA_PROMPT".to_string(), prompt)],
+            handoff: Some(Handoff { pr: p.clone(), repo_root: repo.to_path_buf() }),
+            ..Default::default()
+        });
+    }
+
+    /// Relevo Claude → Copilot: cuando existe la skill y Claude ha terminado. Se llama desde `tick`.
     fn check_reviews(&mut self, ctx: &egui::Context, now: Instant) {
-        let mut launches: Vec<(PrRef, String, PreparedReview, String)> = vec![];
+        let skill = self.cfg.review_skill.trim().to_string();
+        let mut launches: Vec<(PrRef, PathBuf)> = vec![];
         let mut notes: Vec<(u64, String, String)> = vec![];
         for t in &mut self.tabs {
             if let Some(h) = &t.handoff
@@ -2396,32 +2326,20 @@ impl App {
                 t.handoff_checked = Some(now);
                 let settled = matches!(t.tracker.status, TabStatus::Done | TabStatus::Idle)
                     && t.session.shared.since_last_output() > Duration::from_secs(3);
-                let agents = pr::find_review_agents(&h.repo_root);
-                if settled && let Some(a) = agents.iter().find(|a| a.id == "pr-reviewer").or(agents.first()) {
-                    pr::copy_copilot_setup(&h.repo_root, &h.prepared.dir);
-                    launches.push((h.pr.clone(), a.id.clone(), h.prepared.clone(), h.target.clone()));
+                if settled && pr::find_review_skill(&h.repo_root, &skill).is_some() {
+                    launches.push((h.pr.clone(), h.repo_root.clone()));
                     notes.push((
                         t.id,
-                        format!("Agente «{}» creado", a.id),
+                        format!("Skill «{skill}» creada"),
                         format!("Copilot empieza la revisión de la PR #{}", h.pr.id),
                     ));
                     t.handoff = None;
                 }
             }
-            if let Some(r) = &mut t.review
-                && !r.notified
-                && r.checked.is_none_or(|c| now - c > Duration::from_secs(3))
-            {
-                r.checked = Some(now);
-                if r.report.is_file() {
-                    r.notified = true;
-                    notes.push((t.id, format!("Informe de la PR #{} listo", r.pr.id), display_dir(&r.report)));
-                }
-            }
         }
         let keep = self.tabs.get(self.active).map(|t| t.id);
-        for (p, id, prep, target) in launches {
-            self.launch_copilot_review(ctx, &p, &id, &prep, &target);
+        for (p, repo) in launches {
+            self.launch_copilot_review(ctx, &p, &repo);
         }
         if let Some(id) = keep {
             self.active = self.tabs.iter().position(|t| t.id == id).unwrap_or(self.active);
@@ -2626,6 +2544,20 @@ impl App {
                                 .map(|s| PathBuf::from(s.replacen('~', &home().to_string_lossy(), 1)))
                                 .collect();
                         }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Skill de revisión de PRs");
+                        ui.add(egui::TextEdit::singleline(&mut c.review_skill).desired_width(140.0));
+                        ui.label("Proyecto de referencia");
+                        let mut r = c.review_reference_repo.display().to_string();
+                        if ui.add(egui::TextEdit::singleline(&mut r).desired_width(220.0)).changed() {
+                            c.review_reference_repo = PathBuf::from(r.replacen('~', &home().to_string_lossy(), 1));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Texto que se envía a Copilot");
+                        ui.add(egui::TextEdit::singleline(&mut c.review_command_template).desired_width(220.0))
+                            .on_hover_text("Marcadores: {skill}, {id} y {url}. Por defecto: /{skill} {id}");
                     });
                     ui.checkbox(&mut c.option_as_meta, "La tecla ⌥ Opción + letra actúa como Meta (Alt)")
                         .on_hover_text("⌥+flechas, ⌥+borrar y ⌥+Enter funcionan siempre. Los números y símbolos (⌥2 = @ en teclado español) nunca se alteran.");

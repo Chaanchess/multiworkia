@@ -76,6 +76,12 @@ pub struct Config {
     pub review_agent: String,
     /// Agente que crea el revisor cuando el proyecto no tiene uno.
     pub bootstrap_agent: String,
+    /// Skill de Copilot que revisa una PR (`/<skill> <ID>`).
+    pub review_skill: String,
+    /// Proyecto cuya arquitectura de Copilot sirve de ejemplo al crear la de otro.
+    pub review_reference_repo: PathBuf,
+    /// Texto que se envía a Copilot para revisar. Marcadores: {skill}, {id}, {url}.
+    pub review_command_template: String,
 
     pub notify_desktop: bool,
     pub notify_sound: bool,
@@ -153,6 +159,9 @@ impl Default for Config {
             project_dirs: dirs::home_dir().map(|h| vec![h.join("proyectos")]).unwrap_or_default(),
             review_agent: "Copilot".into(),
             bootstrap_agent: "Claude".into(),
+            review_skill: "review-pr-bb".into(),
+            review_command_template: "/{skill} {id}".into(),
+            review_reference_repo: dirs::home_dir().map(|h| h.join("proyectos").join("sca-asyb-uxui")).unwrap_or_default(),
             notify_desktop: true,
             notify_sound: true,
             bounce_dock: true,

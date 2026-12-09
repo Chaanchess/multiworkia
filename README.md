@@ -56,12 +56,12 @@ Arrastra una pestaña para cambiarla de sitio (o clic derecho → ◀ Mover / Mo
 ## Revisar pull requests (⌘⇧R)
 
 1. Menú **+ → 🔍 Revisar pull request…**, ⌘⇧R, o desde el selector de pestaña nueva (⌘T). Si tienes la URL copiada, se rellena sola.
-2. Pega la URL de la PR (GitHub, Bitbucket Cloud/Server, GitLab o Azure DevOps). MultiWorkIA detecta repo y número y busca tu clon local en las carpetas de proyectos (por defecto `~/proyectos`; configurable en Ajustes). Si no lo encuentra, puedes elegir la carpeta o clonarlo.
-3. Descarga la PR en la rama `review/pr-<id>`, por defecto en un **worktree de revisión** (`<repo>-worktrees/review-pr-<id>`), sin tocar tu copia de trabajo. En Bitbucket Cloud indica la rama origen de la PR.
-4. **Si el proyecto tiene agente revisor** de Copilot (`.github/agents/*.agent.md` que hable de review/revisión de PRs), lanza `copilot --agent <id>` con la instrucción de revisar la PR.
-5. **Si no lo tiene**, Claude crea en tu copia del repo `.github/agents/pr-reviewer.agent.md`, las skills (`.github/skills/…`) y `copilot-instructions.md`. Cuando termina, MultiWorkIA pasa la revisión a Copilot con ese agente automáticamente. Esos archivos quedan sin commit para que los revises.
-6. Siempre se exige un **informe local antes de comentar nada en la PR**, y no se publica ningún comentario sin tu confirmación. Si el agente no define ruta propia, el informe va a `.pr-reviews/PR-<id>.md` en tu copia principal (excluido de git). MultiWorkIA avisa cuando aparece; ábrelo con clic derecho en la pestaña → *Abrir informe de la PR*.
-7. Al acabar, borra el worktree desde el panel de cambios (*Eliminar worktree…*).
+2. Pega la URL de la PR (Bitbucket, GitHub, GitLab o Azure DevOps). MultiWorkIA saca repo e ID y busca tu clon local en las carpetas de proyectos (por defecto `~/proyectos`). Si no lo encuentra, puedes elegir la carpeta o clonarlo.
+3. **Si el proyecto tiene la skill `review-pr-bb`** (`.github/skills/review-pr-bb/SKILL.md`), abre Copilot en el proyecto y lanza `/review-pr-bb <ID>`, igual que lo harías a mano.
+4. **Si no la tiene**, Claude crea la arquitectura de Copilot del proyecto (agentes, instructions, skills… incluida `review-pr-bb`) tomando como referencia `~/proyectos/sca-asyb-uxui` (al que se le da acceso con `--add-dir`), pero adaptada a la versión de Angular y la lógica de ese proyecto. Cuando la skill existe y Claude ha terminado, MultiWorkIA abre Copilot con `/review-pr-bb <ID>` automáticamente. Los archivos creados quedan sin commit para que los revises.
+5. El informe local antes de comentar y la confirmación antes de publicar los gestiona la propia skill.
+
+En *Ajustes* puedes cambiar el nombre de la skill, el proyecto de referencia, las carpetas donde buscar repos y el texto que se envía a Copilot (`/{skill} {id}` por defecto; admite `{skill}`, `{id}` y `{url}`). Clic derecho en la pestaña de revisión → *Abrir la PR en el navegador*.
 
 ## Espacios de trabajo y worktrees
 
@@ -96,7 +96,7 @@ src/
   attention.rs       detector de "trabajando / terminado / necesita aprobación"
   changes.rs         panel multi-repo: diff, stage/descartar/commit, worktrees, commits, editor
   git.rs             llamadas a git, worktrees y parseo de diffs
-  pr.rs              revisión de PRs: URL, clon local, agente revisor, worktree e instrucciones
+  pr.rs              revisión de PRs: URL, clon local, skill de revisión e instrucciones para Claude
   caffeine.rs · notify.rs · config.rs · theme.rs
   term/              PTY + emulador, pintado, teclado
 ```

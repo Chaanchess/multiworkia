@@ -4,8 +4,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::WorktreeInfo;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Host {
     GitHub,
@@ -39,27 +37,6 @@ pub struct PrRef {
 }
 
 impl PrRef {
-    pub fn label(&self) -> String {
-        format!("{}/{} #{}", self.owner, self.repo, self.id)
-    }
-
-    /// Rama local donde se descargan los cambios de la PR.
-    pub fn review_branch(&self) -> String {
-        format!("review/pr-{}", self.id)
-    }
-
-    /// Referencia del servidor con el contenido de la PR (None si el servidor no la publica).
-    pub fn fetch_ref(&self) -> Option<String> {
-        match &self.host {
-            Host::GitHub => Some(format!("pull/{}/head", self.id)),
-            Host::BitbucketServer { .. } => Some(format!("refs/pull-requests/{}/from", self.id)),
-            Host::GitLab { .. } => Some(format!("refs/merge-requests/{}/head", self.id)),
-            Host::AzureDevOps { .. } => Some(format!("refs/pull/{}/merge", self.id)),
-            // Bitbucket Cloud no publica refs de PR: hay que indicar la rama origen.
-            Host::BitbucketCloud => None,
-        }
-    }
-
     pub fn clone_url(&self) -> String {
         match &self.host {
             Host::GitHub => format!("https://github.com/{}/{}.git", self.owner, self.repo),
@@ -218,246 +195,51 @@ pub fn find_local_repos(pr: &PrRef, search_dirs: &[PathBuf], extra: &[PathBuf]) 
 }
 
 // ------------------------------------------------------------------------------------------
-// Agentes revisores (Copilot CLI)
+// Skill de revisión (Copilot CLI)
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReviewAgent {
-    /// Identificador para `copilot --agent`: nombre del archivo sin `.agent.md` / `.md`.
-    pub id: String,
-    pub path: PathBuf,
-    pub description: String,
+/// Carpetas de skills de proyecto que reconoce Copilot CLI (la primera es la habitual).
+const SKILL_DIRS: [&str; 3] = [".github/skills", ".claude/skills", ".agents/skills"];
+
+/// Ruta del SKILL.md de la skill de revisión si el proyecto la tiene.
+pub fn find_review_skill(root: &Path, skill: &str) -> Option<PathBuf> {
+    SKILL_DIRS.iter().map(|d| root.join(d).join(skill).join("SKILL.md")).find(|p| p.is_file())
 }
 
-fn frontmatter_field(text: &str, key: &str) -> Option<String> {
-    let body = text.strip_prefix("---")?;
-    let end = body.find("\n---")?;
-    body[..end].lines().find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        (k.trim() == key).then(|| v.trim().trim_matches(['"', '\'']).to_string())
-    })
+/// Lo que se le escribe a Copilot: la skill con el ID de la PR (como lo harías a mano).
+/// `template` admite {skill}, {id} y {url}; vacío = "/{skill} {id}".
+pub fn skill_invocation(template: &str, skill: &str, pr: &PrRef) -> String {
+    let t = if template.trim().is_empty() { "/{skill} {id}" } else { template.trim() };
+    t.replace("{skill}", skill).replace("{id}", &pr.id.to_string()).replace("{url}", &pr.url)
 }
 
-fn is_review_agent(id: &str, text: &str) -> bool {
-    let id = id.to_lowercase();
-    let desc = frontmatter_field(text, "description").unwrap_or_default().to_lowercase();
-    let name = frontmatter_field(text, "name").unwrap_or_default().to_lowercase();
-    let hay = format!("{id} {name} {desc}");
-    let mentions_pr = ["pull request", "pull-request", "pullrequest", " pr ", "pr-", "-pr", "prs", "merge request"]
-        .iter()
-        .any(|k| format!(" {hay} ").contains(k));
-    let mentions_review = ["review", "revis", "reviewer", "revisor"].iter().any(|k| hay.contains(k));
-    mentions_review && (mentions_pr || id.contains("review") || id.contains("revis"))
-}
-
-/// Agentes de Copilot del proyecto (`.github/agents/`) que sirven para revisar PRs.
-pub fn find_review_agents(root: &Path) -> Vec<ReviewAgent> {
-    let dir = root.join(".github").join("agents");
-    let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
-    let mut v: Vec<ReviewAgent> = rd
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            let fname = path.file_name()?.to_string_lossy().to_string();
-            let id = fname.strip_suffix(".agent.md").or_else(|| fname.strip_suffix(".md"))?.to_string();
-            let text = std::fs::read_to_string(&path).ok()?;
-            is_review_agent(&id, &text).then(|| ReviewAgent {
-                description: frontmatter_field(&text, "description").unwrap_or_default(),
-                id,
-                path,
-            })
-        })
-        .collect();
-    v.sort_by(|a, b| a.id.cmp(&b.id));
-    v
-}
-
-/// Copia agentes, skills e instrucciones de Copilot de `from` a `to` (solo lo que falte).
-/// Sirve para que el worktree de revisión tenga el agente aunque la rama de la PR no lo incluya.
-pub fn copy_copilot_setup(from: &Path, to: &Path) {
-    if from == to {
-        return;
-    }
-    fn copy_dir(src: &Path, dst: &Path) {
-        let Ok(rd) = std::fs::read_dir(src) else { return };
-        let _ = std::fs::create_dir_all(dst);
-        for e in rd.flatten() {
-            let (s, d) = (e.path(), dst.join(e.file_name()));
-            if s.is_dir() {
-                copy_dir(&s, &d);
-            } else if !d.exists() {
-                let _ = std::fs::copy(&s, &d);
-            }
-        }
-    }
-    for rel in [".github/agents", ".github/skills"] {
-        copy_dir(&from.join(rel), &to.join(rel));
-    }
-    let ci = ".github/copilot-instructions.md";
-    if from.join(ci).is_file() && !to.join(ci).exists() {
-        let _ = std::fs::copy(from.join(ci), to.join(ci));
-    }
-}
-
-// ------------------------------------------------------------------------------------------
-// Ramas y worktree de revisión
-
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "color.ui=never"])
-        .args(args)
-        .output()
-        .map_err(|e| format!("No se pudo ejecutar git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
-}
-
-/// Rama principal del remoto (origin/HEAD), p. ej. `main` o `develop`.
-pub fn default_branch(root: &Path) -> Option<String> {
-    git(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .ok()
-        .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
-        .or_else(|| {
-            ["main", "master", "develop"]
-                .into_iter()
-                .find(|b| git(root, &["rev-parse", "--verify", "-q", &format!("refs/remotes/origin/{b}")]).is_ok())
-                .map(str::to_string)
-        })
-}
-
-/// Resultado de preparar una revisión.
-#[derive(Clone, Debug)]
-pub struct PreparedReview {
-    /// Carpeta donde trabajará el agente (worktree o el repo principal).
-    pub dir: PathBuf,
-    pub worktree: Option<WorktreeInfo>,
-    pub report: PathBuf,
-}
-
-/// Ruta del informe local: en la copia principal (sobrevive al borrar el worktree).
-pub fn report_path(repo_root: &Path, pr: &PrRef) -> PathBuf {
-    repo_root.join(".pr-reviews").join(format!("PR-{}.md", pr.id))
-}
-
-/// Excluye `.pr-reviews/` en `.git/info/exclude` para que los informes no aparezcan como cambios.
-fn exclude_reports(repo_root: &Path) {
-    let Ok(git_dir) = git(repo_root, &["rev-parse", "--git-common-dir"]) else { return };
-    let git_dir = if Path::new(&git_dir).is_absolute() { PathBuf::from(git_dir) } else { repo_root.join(git_dir) };
-    let file = git_dir.join("info").join("exclude");
-    let current = std::fs::read_to_string(&file).unwrap_or_default();
-    if !current.lines().any(|l| l.trim() == ".pr-reviews/") {
-        let _ = std::fs::create_dir_all(file.parent().unwrap());
-        let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
-        let _ = std::fs::write(&file, format!("{current}{sep}.pr-reviews/\n"));
-    }
-}
-
-/// Descarga la PR y la deja en la rama `review/pr-ID`, en un worktree aparte si `use_worktree`.
-pub fn prepare_review(
-    repo_root: &Path,
-    pr: &PrRef,
-    source_branch: Option<&str>,
-    target: &str,
-    use_worktree: bool,
-) -> Result<PreparedReview, String> {
-    let refspec = match (pr.fetch_ref(), source_branch.map(str::trim).filter(|s| !s.is_empty())) {
-        (_, Some(b)) => b.to_string(),
-        (Some(r), None) => r,
-        (None, None) => {
-            return Err("Bitbucket no publica la PR como referencia: indica la rama origen de la PR.".into());
-        }
-    };
-    git(repo_root, &["fetch", "--quiet", "origin", &refspec])
-        .map_err(|e| format!("No se pudo descargar la PR ({refspec}):\n{e}"))?;
-    let sha = git(repo_root, &["rev-parse", "FETCH_HEAD"])?;
-    if !target.trim().is_empty() {
-        // Rama destino actualizada para que el diff sea correcto (si falla, seguimos).
-        let _ = git(repo_root, &["fetch", "--quiet", "origin", target.trim()]);
-    }
-    exclude_reports(repo_root);
-    let branch = pr.review_branch();
-    let report = report_path(repo_root, pr);
-
-    if !use_worktree {
-        git(repo_root, &["branch", "-f", &branch, &sha])
-            .map_err(|e| format!("No se pudo crear la rama {branch}: {e}"))?;
-        return Ok(PreparedReview { dir: repo_root.to_path_buf(), worktree: None, report });
-    }
-
-    let path = crate::git::worktrees_dir(repo_root).join(format!("review-pr-{}", pr.id));
-    if path.is_dir() {
-        // Ya existía: la actualizamos si no tiene cambios locales.
-        if !crate::git::is_dirty(&path) {
-            git(&path, &["checkout", "-q", "-B", &branch, &sha])?;
-        }
-    } else {
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        let p = path.to_string_lossy().to_string();
-        git(repo_root, &["worktree", "add", "-q", "-B", &branch, &p, &sha])?;
-    }
-    copy_copilot_setup(repo_root, &path);
-    let info = WorktreeInfo {
-        repo_root: repo_root.to_path_buf(),
-        path: path.clone(),
-        branch,
-        base_branch: target.trim().to_string(),
-        review: true,
-    };
-    Ok(PreparedReview { dir: path, worktree: Some(info), report })
-}
-
-// ------------------------------------------------------------------------------------------
-// Instrucciones para los agentes
-
-pub fn review_prompt(pr: &PrRef, target: &str, in_worktree: bool, report: &Path) -> String {
-    let branch = pr.review_branch();
-    let t = if target.trim().is_empty() { "main".to_string() } else { target.trim().to_string() };
-    let where_ = if in_worktree {
-        format!("Estás en un worktree de revisión con la rama `{branch}` (los cambios de la PR) ya activa.")
-    } else {
-        format!("Los cambios de la PR están en la rama local `{branch}`: no la saques ni cambies de rama.")
+/// Instrucción para que Claude cree la arquitectura de Copilot del proyecto.
+pub fn bootstrap_prompt(pr: &PrRef, skill: &str, reference: Option<&Path>) -> String {
+    let reference_part = match reference {
+        Some(r) => format!(
+            "Toma como referencia la arquitectura del proyecto `{}` (tienes acceso a esa carpeta): misma estructura \
+             de carpetas dentro de `.github/` (agentes, instructions, skills, prompts…) y mismos tipos de artefactos. \
+             Pero NO la copies tal cual: adáptala a ESTE proyecto, a su versión de Angular, sus dependencias, su \
+             estructura y sus reglas de negocio; no traslades lógica del proyecto de referencia que aquí no aplique.",
+            r.display()
+        ),
+        None => "No hay proyecto de referencia disponible: diseña la arquitectura siguiendo las buenas prácticas \
+                 de Copilot (`.github/agents`, `.github/instructions`, `.github/skills`, `.github/copilot-instructions.md`)."
+            .to_string(),
     };
     format!(
-        "Revisa la pull request #{id} de {label} ({url}). {where_} \
-         La rama destino es `{t}`: revisa el diff con `git diff origin/{t}...{branch}` y los commits con \
-         `git log origin/{t}..{branch}`. \
-         IMPORTANTE: 1) Antes de publicar nada, genera el informe de revisión en un fichero local: si tu \
-         agente ya define dónde guardarlo, usa esa ruta; si no, guárdalo en `{report}`. El informe debe ir \
-         en español, con los hallazgos ordenados por severidad e indicando archivo y línea. \
-         2) NO publiques comentarios en la PR hasta que yo lo confirme explícitamente. \
-         3) No modifiques el código ni hagas commits.",
-        id = pr.id,
-        label = pr.label(),
-        url = pr.url,
-        report = report.display(),
-    )
-}
-
-pub fn bootstrap_prompt(pr: &PrRef, report: &Path) -> String {
-    format!(
-        "Este repositorio no tiene un agente revisor de pull requests para GitHub Copilot CLI. Crea la \
-         arquitectura necesaria para que Copilot revise las PRs de este proyecto, sin revisar tú la PR: \
-         1) Analiza el proyecto: stack, estructura, convenciones, cómo se ejecutan tests y linters, y los \
-         ficheros README, AGENTS.md, CLAUDE.md o .github/copilot-instructions.md si existen. \
-         2) Crea el agente de Copilot `.github/agents/pr-reviewer.agent.md` (el nombre del archivo es \
-         importante: MultiWorkIA lo lanzará con `copilot --agent pr-reviewer`), con frontmatter `name` y \
-         `description` y un proceso de revisión: alcance del diff contra la rama destino, corrección, \
-         seguridad, rendimiento, tests y convenciones del proyecto. El agente debe SIEMPRE: generar primero \
-         un informe local en `.pr-reviews/PR-<número>.md` (en español, hallazgos por severidad con archivo y \
-         línea), NO publicar comentarios en la PR hasta que el usuario lo confirme explícitamente, y no \
-         modificar código. \
-         3) Crea las skills de apoyo en `.github/skills/<nombre>/SKILL.md` (por ejemplo convenciones del \
-         proyecto, checklist de seguridad y cómo ejecutar tests y lint). \
-         4) Si no existe, crea `.github/copilot-instructions.md` con el contexto del proyecto. \
-         No hagas commit de estos archivos. Al terminar, resume lo que has creado: MultiWorkIA pasará \
-         entonces la revisión de la PR #{id} ({url}) a Copilot con ese agente (informe en `{report}`).",
+        "Este proyecto no tiene la skill de revisión de pull requests `{skill}` para GitHub Copilot CLI. \
+         Crea la arquitectura de Copilot del proyecto: agentes, instructions, skills y lo que corresponda. \
+         {reference_part} \
+         Antes de escribir, analiza el proyecto (package.json y versión de Angular, estructura, convenciones, cómo \
+         se ejecutan tests y lint, README y documentación). \
+         Requisito imprescindible: debe quedar la skill `.github/skills/{skill}/SKILL.md`, que en Copilot se lanza \
+         como `/{skill} <ID de la PR>` y revisa esa pull request con el mismo funcionamiento que la de referencia, \
+         incluido generar primero un informe local con lo que hay que mejorar y no publicar comentarios en la PR \
+         hasta que el usuario lo confirme. \
+         No revises la PR tú y no hagas commit de los archivos. Al terminar, resume lo que has creado: MultiWorkIA \
+         lanzará entonces Copilot con `/{skill} {id}` para revisar la PR #{id} ({url}).",
         id = pr.id,
         url = pr.url,
-        report = report.display(),
     )
 }
 
@@ -474,11 +256,9 @@ mod tests {
     fn parses_pr_urls() {
         let g = parse_pr_url("https://github.com/Chaanchess/multiworkia/pull/12/files").unwrap();
         assert_eq!((g.owner.as_str(), g.repo.as_str(), g.id, g.host.clone()), ("Chaanchess", "multiworkia", 12, Host::GitHub));
-        assert_eq!(g.fetch_ref().as_deref(), Some("pull/12/head"));
 
         let b = parse_pr_url("https://bitbucket.org/garaje/sca-asyb-uxui/pull-requests/345/diff").unwrap();
         assert_eq!((b.owner.as_str(), b.repo.as_str(), b.id), ("garaje", "sca-asyb-uxui", 345));
-        assert_eq!(b.fetch_ref(), None);
         assert_eq!(b.clone_url(), "https://bitbucket.org/garaje/sca-asyb-uxui.git");
 
         let s = parse_pr_url("https://git.empresa.com/projects/SCA/repos/portal/pull-requests/7/overview").unwrap();
@@ -508,72 +288,48 @@ mod tests {
     }
 
     #[test]
-    fn detects_review_agents() {
-        let dir = std::env::temp_dir().join(format!("mwia-agents-{}", std::process::id()));
+    fn detects_review_skill_and_builds_prompts() {
+        let dir = std::env::temp_dir().join(format!("mwia-skill-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let agents = dir.join(".github/agents");
-        std::fs::create_dir_all(&agents).unwrap();
-        std::fs::write(agents.join("pr-reviewer.agent.md"), "---\nname: PR Reviewer\ndescription: Revisa pull requests\n---\nHola").unwrap();
-        std::fs::write(agents.join("tester.agent.md"), "---\ndescription: Escribe tests\n---\n").unwrap();
-        std::fs::write(agents.join("code-review.md"), "---\ndescription: Code review of changes\n---\n").unwrap();
-        let found: Vec<String> = find_review_agents(&dir).into_iter().map(|a| a.id).collect();
-        assert_eq!(found, vec!["code-review".to_string(), "pr-reviewer".to_string()]);
+        std::fs::create_dir_all(dir.join(".github/skills/otra")).unwrap();
+        std::fs::write(dir.join(".github/skills/otra/SKILL.md"), "x").unwrap();
+        assert!(find_review_skill(&dir, "review-pr-bb").is_none());
+        std::fs::create_dir_all(dir.join(".github/skills/review-pr-bb")).unwrap();
+        std::fs::write(dir.join(".github/skills/review-pr-bb/SKILL.md"), "---\nname: review-pr-bb\n---\n").unwrap();
+        assert!(find_review_skill(&dir, "review-pr-bb").is_some());
+
+        let pr = parse_pr_url("https://bitbucket.org/garaje/app/pull-requests/345").unwrap();
+        assert_eq!(skill_invocation("", "review-pr-bb", &pr), "/review-pr-bb 345");
+        assert_eq!(
+            skill_invocation("Usa la skill {skill} para revisar la PR {id} ({url})", "review-pr-bb", &pr),
+            "Usa la skill review-pr-bb para revisar la PR 345 (https://bitbucket.org/garaje/app/pull-requests/345)"
+        );
+        let p = bootstrap_prompt(&pr, "review-pr-bb", Some(Path::new("/Users/f/proyectos/sca-asyb-uxui")));
+        assert!(p.contains(".github/skills/review-pr-bb/SKILL.md"));
+        assert!(p.contains("sca-asyb-uxui"));
+        assert!(p.contains("/review-pr-bb 345"));
+        assert!(p.contains("versión de Angular"));
     }
 
     #[test]
-    fn prepares_review_worktree_from_github_style_ref() {
-        // "origin" bare con una PR en refs/pull/5/head, y un clon local.
-        let base = std::env::temp_dir().join(format!("mwia-pr-{}", std::process::id()));
+    fn finds_local_clone_by_remote_or_name() {
+        let base = std::env::temp_dir().join(format!("mwia-find-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let origin = base.join("origin.git");
-        let work = base.join("seed");
-        let sh = |dir: &Path, args: &[&str]| {
-            let ok = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success();
-            assert!(ok, "git {args:?}");
+        let mk = |name: &str, remote: Option<&str>| {
+            let d = base.join("proyectos").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            Command::new("git").arg("-C").arg(&d).args(["init", "-q"]).output().unwrap();
+            if let Some(r) = remote {
+                Command::new("git").arg("-C").arg(&d).args(["remote", "add", "origin", r]).output().unwrap();
+            }
+            d
         };
-        std::fs::create_dir_all(&work).unwrap();
-        sh(&base, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
-        sh(&work, &["init", "-q", "-b", "main"]);
-        sh(&work, &["config", "user.email", "t@t"]);
-        sh(&work, &["config", "user.name", "T"]);
-        std::fs::write(work.join("a.txt"), "1\n").unwrap();
-        sh(&work, &["add", "-A"]);
-        sh(&work, &["commit", "-qm", "base"]);
-        sh(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
-        sh(&work, &["push", "-q", "origin", "main"]);
-        std::fs::write(work.join("a.txt"), "1\n2\n").unwrap();
-        sh(&work, &["commit", "-qam", "cambio de la PR"]);
-        sh(&work, &["push", "-q", "origin", "HEAD:refs/pull/5/head"]);
-
-        let clone = base.join("proyectos").join("app");
-        std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
-        sh(&base, &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
-        // Agente revisor en la copia principal (sin commit): debe copiarse al worktree.
-        std::fs::create_dir_all(clone.join(".github/agents")).unwrap();
-        std::fs::write(clone.join(".github/agents/pr-reviewer.agent.md"), "---\ndescription: PR review\n---\n").unwrap();
-
-        let pr = PrRef { url: "https://github.com/o/app/pull/5".into(), host: Host::GitHub, owner: "o".into(), repo: "app".into(), id: 5 };
-        assert_eq!(default_branch(&clone).as_deref(), Some("main"));
-        let prep = prepare_review(&clone, &pr, None, "main", true).unwrap();
-        let wt = prep.worktree.clone().unwrap();
-        assert!(wt.review);
-        assert_eq!(std::fs::read_to_string(prep.dir.join("a.txt")).unwrap(), "1\n2\n");
-        assert!(prep.dir.join(".github/agents/pr-reviewer.agent.md").is_file());
-        assert_eq!(prep.report, clone.join(".pr-reviews/PR-5.md"));
-        // Los informes no ensucian git status.
-        std::fs::create_dir_all(clone.join(".pr-reviews")).unwrap();
-        std::fs::write(&prep.report, "informe").unwrap();
-        let st = git(&clone, &["status", "--porcelain"]).unwrap();
-        assert!(!st.contains(".pr-reviews"), "{st}");
-        // Repetir la revisión reutiliza el worktree.
-        assert!(prepare_review(&clone, &pr, None, "main", true).is_ok());
-        // Sin worktree: rama local review/pr-5.
-        crate::git::remove_worktree(&wt, true).unwrap();
-        let p2 = prepare_review(&clone, &pr, None, "main", false).unwrap();
-        assert_eq!(p2.dir, clone);
-        assert!(git(&clone, &["rev-parse", "--verify", "review/pr-5"]).is_ok());
-        // Búsqueda del clon por remoto.
-        let found = find_local_repos(&pr, &[base.join("proyectos")], &[]);
-        assert_eq!(found, vec![clone.clone()], "por nombre de carpeta");
+        let exact = mk("mi-copia", Some("git@bitbucket.org:garaje/sca-asyb-uxui.git"));
+        let by_name = mk("sca-asyb-uxui", None);
+        let pr = parse_pr_url("https://bitbucket.org/garaje/sca-asyb-uxui/pull-requests/1").unwrap();
+        // Coincide por remoto: gana a la carpeta que solo se llama igual.
+        assert_eq!(find_local_repos(&pr, &[base.join("proyectos")], &[]), vec![exact]);
+        let other = parse_pr_url("https://bitbucket.org/otro/sca-asyb-uxui/pull-requests/1").unwrap();
+        assert_eq!(find_local_repos(&other, &[base.join("proyectos")], &[]), vec![by_name]);
     }
 }
