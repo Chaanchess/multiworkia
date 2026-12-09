@@ -346,7 +346,7 @@ pub fn create_worktree(repo_root: &Path, branch: &str) -> Result<crate::config::
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let p = path.to_string_lossy().to_string();
     git(repo_root, &["worktree", "add", "-q", "-b", branch, &p, "HEAD"])?;
-    Ok(crate::config::WorktreeInfo { repo_root: repo_root.to_path_buf(), path, branch: branch.into(), base_branch })
+    Ok(crate::config::WorktreeInfo { repo_root: repo_root.to_path_buf(), path, branch: branch.into(), base_branch, review: false })
 }
 
 fn branch_name(root: &Path) -> Option<String> {

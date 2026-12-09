@@ -37,6 +37,9 @@ pub struct WorktreeInfo {
     pub branch: String,
     /// Rama de la que partió (donde se fusionará).
     pub base_branch: String,
+    /// Worktree de revisión de una PR (no se fusiona; solo se elimina).
+    #[serde(default)]
+    pub review: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,6 +70,12 @@ pub struct Config {
     pub workspaces: Vec<Workspace>,
     /// Dónde abre ⌘T las pestañas nuevas: "ask" (preguntar), "current" (carpeta actual) o "home".
     pub new_tab_location: String,
+    /// Carpetas donde buscar los repos de las PRs a revisar (se miran sus hijos y nietos).
+    pub project_dirs: Vec<PathBuf>,
+    /// Agente que revisa las PRs (nombre de la lista de agentes).
+    pub review_agent: String,
+    /// Agente que crea el revisor cuando el proyecto no tiene uno.
+    pub bootstrap_agent: String,
 
     pub notify_desktop: bool,
     pub notify_sound: bool,
@@ -141,6 +150,9 @@ impl Default for Config {
             recent_projects: vec![],
             workspaces: vec![],
             new_tab_location: "ask".into(),
+            project_dirs: dirs::home_dir().map(|h| vec![h.join("proyectos")]).unwrap_or_default(),
+            review_agent: "Copilot".into(),
+            bootstrap_agent: "Claude".into(),
             notify_desktop: true,
             notify_sound: true,
             bounce_dock: true,

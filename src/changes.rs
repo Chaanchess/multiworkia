@@ -387,6 +387,17 @@ impl ChangesPanel {
                 .inner_margin(6)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        if wt.review {
+                            ui.label(
+                                RichText::new(format!("🔍 Worktree de revisión «{}» · destino «{}»", wt.branch, wt.base_branch))
+                                    .color(theme::DIFF_HUNK_FG)
+                                    .size(12.5),
+                            );
+                            if ui.small_button("Eliminar worktree…").on_hover_text("Cuando termines la revisión").clicked() {
+                                self.requests.push(PanelRequest::RemoveWorktree(wt.clone()));
+                            }
+                            return;
+                        }
                         ui.label(
                             RichText::new(format!("🌿 Worktree «{}» · sale de «{}»", wt.branch, wt.base_branch))
                                 .color(theme::DIFF_HUNK_FG)

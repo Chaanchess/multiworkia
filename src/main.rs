@@ -7,6 +7,7 @@ mod changes;
 mod config;
 mod git;
 mod notify;
+mod pr;
 mod term;
 mod theme;
 
@@ -49,6 +50,7 @@ mod e2e_tests {
                 startup_command: Some(script.display().to_string()),
                 tab_id: 1,
                 size: Some((80, 24)),
+                env: vec![],
             },
             ctx,
         )

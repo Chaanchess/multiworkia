@@ -217,6 +217,8 @@ pub struct SpawnOptions {
     pub tab_id: u64,
     /// Tamaño inicial (columnas, filas); así el programa arranca ya con el tamaño real.
     pub size: Option<(u16, u16)>,
+    /// Variables de entorno extra (p. ej. la instrucción larga para un agente).
+    pub env: Vec<(String, String)>,
 }
 
 pub struct TermSession {
@@ -259,6 +261,9 @@ impl TermSession {
         cmd.env("TERM_PROGRAM", "MultiWorkIA");
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
         cmd.env("MULTIWORKIA_TAB_ID", opts.tab_id.to_string());
+        for (k, v) in &opts.env {
+            cmd.env(k, v);
+        }
         if std::env::var("LANG").map(|l| l.is_empty()).unwrap_or(true) {
             cmd.env("LANG", "es_ES.UTF-8");
         }

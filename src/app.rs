@@ -15,6 +15,7 @@ use crate::changes::{ChangesPanel, PanelRequest};
 use crate::config::{Agent, Config, SavedTab, Workspace, WorktreeInfo, default_approval_patterns, default_working_patterns};
 use crate::git;
 use crate::notify;
+use crate::pr::{self, PrRef, PreparedReview, ReviewAgent};
 use crate::term::session::{SpawnOptions, TermSession, display_dir};
 use crate::term::view::{self, ViewOptions, ViewState};
 use crate::theme;
@@ -40,6 +41,44 @@ pub struct Tab {
     git: std::sync::Arc<std::sync::Mutex<git::GitSummary>>,
     git_inflight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     git_polled: Option<Instant>,
+    /// Pestaña de revisión de una PR (para avisar cuando esté el informe).
+    pub review: Option<ReviewTab>,
+    /// Claude está creando el agente revisor; al terminar se lanza Copilot.
+    handoff: Option<Handoff>,
+    handoff_checked: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub struct ReviewTab {
+    pub pr: PrRef,
+    pub report: PathBuf,
+    pub notified: bool,
+    checked: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct Handoff {
+    pr: PrRef,
+    repo_root: PathBuf,
+    prepared: PreparedReview,
+    target: String,
+}
+
+struct PrDialog {
+    url: String,
+    pr: Option<PrRef>,
+    searched: Option<PrRef>,
+    search_job: Option<git::Job<Vec<PathBuf>>>,
+    candidates: Vec<PathBuf>,
+    repo: Option<PathBuf>,
+    loaded_repo: Option<PathBuf>,
+    agents: Vec<ReviewAgent>,
+    agent: Option<String>,
+    source_branch: String,
+    target: String,
+    use_worktree: bool,
+    prepare_job: Option<git::Job<Result<PreparedReview, String>>>,
+    error: Option<String>,
 }
 
 impl Tab {
@@ -121,6 +160,7 @@ impl Tab {
             worktrees: self.worktrees.clone(),
             show_changes: self.show_changes,
             resume: false,
+            ..Default::default()
         }
     }
 
@@ -141,6 +181,11 @@ pub struct Launch {
     pub show_changes: bool,
     /// Usar el comando de "reanudar" del agente (al restaurar la sesión).
     pub resume: bool,
+    /// Comando concreto a lanzar (en lugar del comando normal del agente).
+    pub command: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub review: Option<ReviewTab>,
+    handoff: Option<Handoff>,
 }
 
 /// Pone una ruta entre comillas simples para el shell.
@@ -214,6 +259,8 @@ enum Action {
     OpenInCode(usize),
     /// Mueve la pestaña `from` a la posición `to`.
     MoveTab { from: usize, to: usize },
+    ReviewPr,
+    OpenReport(usize),
     MergeWorktree(WorktreeInfo),
     RemoveWorktree(WorktreeInfo),
     PickFolder { agent: Option<String> },
@@ -280,6 +327,7 @@ pub struct App {
     /// Pestaña que estaba activa antes de la actual (para ⌘D).
     prev_active: Option<u64>,
     palette_mode: PaletteMode,
+    pr_dialog: Option<PrDialog>,
 }
 
 /// Consume un atajo comparando tanto la tecla lógica como la física: en teclados no ingleses
@@ -363,6 +411,7 @@ impl App {
             tab_drag: None,
             prev_active: None,
             palette_mode: PaletteMode::Commands,
+            pr_dialog: None,
             cfg,
         };
         app.changes.auto_refresh = true;
@@ -379,6 +428,7 @@ impl App {
                     worktrees: saved.worktrees.into_iter().filter(|w| w.path.is_dir()).collect(),
                     show_changes: saved.show_changes,
                     resume: true,
+                    ..Default::default()
                 });
             }
             app.active = 0;
@@ -422,17 +472,16 @@ impl App {
     fn spawn(&mut self, ctx: &egui::Context, l: Launch) {
         let id = self.next_id;
         self.next_id += 1;
-        let command = l
-            .agent
-            .as_deref()
-            .and_then(|n| self.agent(n))
-            .map(|a| agent_command(a, &l.extra_dirs, l.resume));
+        let command = l.command.clone().or_else(|| {
+            l.agent.as_deref().and_then(|n| self.agent(n)).map(|a| agent_command(a, &l.extra_dirs, l.resume))
+        });
         let opts = SpawnOptions {
             cwd: l.cwd.clone(),
             shell: self.cfg.shell(),
             startup_command: command,
             tab_id: id,
             size: self.grid,
+            env: l.env.clone(),
         };
         match TermSession::spawn(opts, ctx.clone()) {
             Ok(session) => {
@@ -454,6 +503,9 @@ impl App {
                     git: Default::default(),
                     git_inflight: Default::default(),
                     git_polled: None,
+                    review: l.review,
+                    handoff: l.handoff,
+                    handoff_checked: None,
                 });
                 self.active = self.tabs.len() - 1;
                 self.focus_terminal = true;
@@ -655,6 +707,7 @@ impl App {
         for (i, a) in alerts {
             self.fire(ctx, i, a);
         }
+        self.check_reviews(ctx, now);
         // Al mirar una pestaña desaparece su aviso emergente.
         let viewing = self.window_focused.then(|| self.tabs.get(self.active).map(|t| t.id)).flatten();
         self.toasts.retain(|t| t.until > now && Some(t.tab_id) != viewing);
@@ -736,6 +789,7 @@ impl App {
         }
         on(Key::T, false, true, Action::NewTabShortcut { agent: None });
         on(Key::D, false, true, Action::ToggleSplit);
+        on(Key::R, true, true, Action::ReviewPr);
         on(Key::E, false, true, Action::ToggleChanges);
         on(Key::J, false, true, Action::NextPending);
         on(Key::P, false, true, Action::OpenPalette);
@@ -800,6 +854,24 @@ impl App {
                 {
                     self.split = Some(Split { left: cur, right: other, ratio: 0.5 });
                     self.focus_terminal = true;
+                }
+            }
+            Action::ReviewPr => self.open_pr_dialog(),
+            Action::OpenReport(i) => {
+                if let Some(t) = self.tabs.get_mut(i)
+                    && let Some(r) = &t.review
+                {
+                    let report = r.report.clone();
+                    t.show_changes = true;
+                    self.active = i;
+                    if report.is_file() {
+                        self.changes.open_in_editor(report);
+                    } else {
+                        self.error = Some(format!(
+                            "Aún no existe {}. Si el agente del proyecto guarda el informe en otra ruta, búscalo ahí.",
+                            display_dir(&report)
+                        ));
+                    }
                 }
             }
             Action::MoveTab { from, to } => {
@@ -889,7 +961,8 @@ impl App {
                     }
                 }
                 let dirty = infos.iter().any(|w| w.path.is_dir() && git::is_dirty(&w.path));
-                let ahead = infos.iter().map(git::commits_ahead).sum();
+                let review = infos.iter().all(|w| w.review);
+                let ahead = if review { 0 } else { infos.iter().map(git::commits_ahead).sum() };
                 self.remove_dialog = Some(RemoveWorktreeDialog { infos, dirty, ahead, delete_branch: ahead == 0 });
             }
             Action::PickFolder { agent } => {
@@ -1109,6 +1182,10 @@ impl App {
                         self.pending_actions.push(Action::OpenInCode(i));
                         ui.close();
                     }
+                    if tab.review.is_some() && ui.button("📄 Abrir informe de la PR").clicked() {
+                        self.pending_actions.push(Action::OpenReport(i));
+                        ui.close();
+                    }
                     ui.horizontal(|ui| {
                         if ui.add_enabled(i > 0, egui::Button::new("◀ Mover")).on_hover_text("Mover a la izquierda").clicked() {
                             self.pending_actions.push(Action::MoveTab { from: i, to: i - 1 });
@@ -1136,7 +1213,7 @@ impl App {
                     }
                     for wt in &tab.worktrees {
                         ui.separator();
-                        if ui.button(format!("🌿 Fusionar «{}» en {}", wt.branch, wt.base_branch)).clicked() {
+                        if !wt.review && ui.button(format!("🌿 Fusionar «{}» en {}", wt.branch, wt.base_branch)).clicked() {
                             self.pending_actions.push(Action::MergeWorktree(wt.clone()));
                             ui.close();
                         }
@@ -1254,6 +1331,10 @@ impl App {
                     self.pending_actions.push(Action::NewTab { cwd: None, agent: Some(a.name.clone()) });
                     ui.close();
                 }
+            }
+            if ui.button(format!("🔍 Revisar pull request…    {}", kbd(Key::R, true))).clicked() {
+                self.pending_actions.push(Action::ReviewPr);
+                ui.close();
             }
             if ui.button(format!("◫ Dividir pantalla    {}", kbd(Key::D, false))).clicked() {
                 self.pending_actions.push(Action::ToggleSplit);
@@ -1387,6 +1468,7 @@ impl App {
             && self.palette.is_none()
             && self.renaming.is_none()
             && self.ws_editor.is_none()
+            && self.pr_dialog.is_none()
             && self.worktree_dialog.is_none();
         self.active = self.active.min(self.tabs.len() - 1);
         let full = ui.available_rect_before_wrap();
@@ -1672,6 +1754,7 @@ impl App {
         }
 
         self.worktree_dialog_ui(ctx);
+        self.pr_dialog_ui(ctx);
         self.remove_dialog_ui(ctx);
         self.ws_editor_ui(ctx);
         if let Some(text) = self.info.clone() {
@@ -1988,8 +2071,373 @@ impl App {
             v.push((format!("{what} en {}", display_dir(dir)), Action::NewTab { cwd: Some(dir.clone()), agent: agent.clone() }));
         }
         v.push((format!("{what} en otra carpeta…"), Action::PickFolder { agent: agent.clone() }));
+        v.push(("🔍 Revisar una pull request…".into(), Action::ReviewPr));
         v.push((format!("{what} en worktree nuevo (carpetas de esta pestaña)"), Action::NewWorktree { agent: agent.clone() }));
         v
+    }
+
+
+    // --------------------------------------------------------------------------------------
+    // Revisión de pull requests
+
+    fn agent_cmd_or(&self, name: &str, fallback: &str) -> String {
+        self.agent(name).map(|a| a.command.trim().to_string()).filter(|c| !c.is_empty()).unwrap_or_else(|| fallback.into())
+    }
+
+    fn open_pr_dialog(&mut self) {
+        // Si hay una URL de PR en el portapapeles, la usamos.
+        #[allow(unused_mut)]
+        let mut url = String::new();
+        #[cfg(target_os = "macos")]
+        if let Ok(out) = std::process::Command::new("pbpaste").output() {
+            let clip = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if pr::parse_pr_url(&clip).is_some() {
+                url = clip;
+            }
+        }
+        self.pr_dialog = Some(PrDialog {
+            url,
+            pr: None,
+            searched: None,
+            search_job: None,
+            candidates: vec![],
+            repo: None,
+            loaded_repo: None,
+            agents: vec![],
+            agent: None,
+            source_branch: String::new(),
+            target: String::new(),
+            use_worktree: true,
+            prepare_job: None,
+            error: None,
+        });
+    }
+
+    fn pr_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.pr_dialog.take() else { return };
+        // Interpretar la URL y buscar el repo en local.
+        d.pr = pr::parse_pr_url(&d.url);
+        if let Some(p) = d.pr.clone()
+            && d.searched.as_ref() != Some(&p)
+        {
+            d.searched = Some(p.clone());
+            d.candidates.clear();
+            d.repo = None;
+            d.loaded_repo = None;
+            let dirs = self.cfg.project_dirs.clone();
+            let mut extra: Vec<PathBuf> = self.cfg.recent_projects.clone();
+            extra.extend(self.cfg.workspaces.iter().flat_map(|w| w.folders.clone()));
+            extra.extend(self.tabs.iter().map(|t| t.initial_cwd.clone()));
+            d.search_job = Some(git::Job::spawn(ctx, move || pr::find_local_repos(&p, &dirs, &extra)));
+        }
+        if let Some(job) = &d.search_job
+            && let Some(res) = job.poll()
+        {
+            d.search_job = None;
+            d.candidates = res.unwrap_or_default();
+            d.repo = d.candidates.first().cloned();
+        }
+        if d.repo != d.loaded_repo {
+            d.loaded_repo = d.repo.clone();
+            if let Some(r) = &d.repo {
+                d.agents = pr::find_review_agents(r);
+                d.agent = d
+                    .agents
+                    .iter()
+                    .find(|a| a.id == "pr-reviewer")
+                    .or(d.agents.first())
+                    .map(|a| a.id.clone());
+                d.target = pr::default_branch(r).unwrap_or_else(|| "main".into());
+            } else {
+                d.agents.clear();
+                d.agent = None;
+            }
+        }
+        // ¿Terminó la descarga de la PR?
+        let mut started: Option<PreparedReview> = None;
+        if let Some(job) = &d.prepare_job
+            && let Some(res) = job.poll()
+        {
+            d.prepare_job = None;
+            match res {
+                Some(Ok(p)) => started = Some(p),
+                Some(Err(e)) => d.error = Some(e),
+                None => d.error = Some("La preparación falló".into()),
+            }
+        }
+        if let Some(prep) = started {
+            self.start_review(ctx, &d, prep);
+            return; // diálogo cerrado
+        }
+
+        let mut close = false;
+        let mut start = false;
+        let mut clone_repo = false;
+        let busy = d.prepare_job.is_some();
+        egui::Modal::new(egui::Id::unique("pr_dialog")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label(RichText::new("🔍 Revisar pull request").strong().size(16.0));
+            ui.add_space(4.0);
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut d.url)
+                    .hint_text("Pega la URL de la PR (GitHub, Bitbucket, GitLab o Azure DevOps)")
+                    .desired_width(f32::INFINITY),
+            );
+            if d.url.is_empty() {
+                r.request_focus();
+            }
+            let Some(p) = d.pr.clone() else {
+                if !d.url.trim().is_empty() {
+                    ui.colored_label(theme::STATUS_EXITED, "No reconozco esa URL como una pull request.");
+                }
+                ui.add_space(6.0);
+                if ui.button("Cancelar").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    close = true;
+                }
+                return;
+            };
+            ui.label(
+                RichText::new(format!("{} · {}/{} · PR #{}", p.host.label(), p.owner, p.repo, p.id))
+                    .color(theme::ACCENT)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+
+            // Repositorio local
+            ui.horizontal(|ui| {
+                ui.label("Repositorio local");
+                if d.search_job.is_some() {
+                    ui.spinner();
+                    ui.label(RichText::new("buscando…").color(theme::MUTED));
+                } else if d.candidates.is_empty() {
+                    ui.colored_label(theme::STATUS_APPROVAL, "no lo encuentro");
+                } else {
+                    let sel = d.repo.as_ref().map(|r| display_dir(r)).unwrap_or_default();
+                    egui::ComboBox::from_id_salt("pr_repo").selected_text(sel).width(300.0).show_ui(ui, |ui| {
+                        for c in d.candidates.clone() {
+                            let label = display_dir(&c);
+                            ui.selectable_value(&mut d.repo, Some(c), label);
+                        }
+                    });
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("📂 Elegir carpeta…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().set_title("Clon local del repositorio").pick_folder()
+                {
+                    match git::repo_root(&dir) {
+                        Some(root) => {
+                            if !d.candidates.contains(&root) {
+                                d.candidates.insert(0, root.clone());
+                            }
+                            d.repo = Some(root);
+                        }
+                        None => d.error = Some("Esa carpeta no es un repositorio git".into()),
+                    }
+                }
+                if d.candidates.is_empty() && d.search_job.is_none() {
+                    let dest = self.cfg.project_dirs.first().cloned().unwrap_or_else(home);
+                    if ui
+                        .small_button(format!("⬇ Clonar en {}", display_dir(&dest)))
+                        .on_hover_text(p.clone_url())
+                        .clicked()
+                    {
+                        clone_repo = true;
+                    }
+                    if ui.small_button("↻ Buscar otra vez").clicked() {
+                        d.searched = None;
+                    }
+                }
+            });
+
+            if d.repo.is_some() {
+                ui.add_space(6.0);
+                egui::Grid::new("pr_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    if p.fetch_ref().is_none() {
+                        ui.label("Rama de la PR");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut d.source_branch)
+                                .hint_text("feature/… (la ves en la página de la PR)")
+                                .desired_width(300.0),
+                        );
+                        ui.end_row();
+                    }
+                    ui.label("Rama destino");
+                    ui.add(egui::TextEdit::singleline(&mut d.target).desired_width(300.0));
+                    ui.end_row();
+                    ui.label("Agente revisor");
+                    if d.agents.is_empty() {
+                        ui.label(
+                            RichText::new("Este proyecto no tiene uno")
+                                .color(theme::STATUS_APPROVAL),
+                        );
+                    } else {
+                        let sel = d.agent.clone().unwrap_or_default();
+                        egui::ComboBox::from_id_salt("pr_agent").selected_text(&sel).width(300.0).show_ui(ui, |ui| {
+                            for a in d.agents.clone() {
+                                let label = if a.description.is_empty() { a.id.clone() } else { format!("{} — {}", a.id, a.description) };
+                                ui.selectable_value(&mut d.agent, Some(a.id.clone()), label);
+                            }
+                        });
+                    }
+                    ui.end_row();
+                });
+                ui.checkbox(&mut d.use_worktree, "Revisar en un worktree aparte (no toca tu copia de trabajo)");
+                ui.add_space(4.0);
+                let note = if d.agents.is_empty() {
+                    format!(
+                        "{} creará el agente revisor (.github/agents/pr-reviewer.agent.md) y sus skills en tu copia del repo. \
+                         Cuando termine, {} hará la revisión con él.",
+                        self.cfg.bootstrap_agent, self.cfg.review_agent
+                    )
+                } else {
+                    format!("{} revisará la PR con el agente «{}».", self.cfg.review_agent, d.agent.clone().unwrap_or_default())
+                };
+                ui.label(RichText::new(note).color(theme::MUTED).size(12.0));
+                ui.label(
+                    RichText::new("Antes de comentar nada en la PR generará un informe local y esperará tu confirmación.")
+                        .color(theme::MUTED)
+                        .size(12.0),
+                );
+            }
+            if let Some(e) = &d.error {
+                ui.colored_label(theme::STATUS_EXITED, e);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let can = d.repo.is_some() && !busy && (p.fetch_ref().is_some() || !d.source_branch.trim().is_empty());
+                if ui.add_enabled(can, egui::Button::new(RichText::new("Empezar revisión").strong())).clicked() {
+                    start = true;
+                }
+                if busy {
+                    ui.spinner();
+                    ui.label(RichText::new("Descargando la PR…").color(theme::MUTED));
+                }
+                if ui.button("Cancelar").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    close = true;
+                }
+            });
+        });
+
+        if close {
+            self.focus_terminal = true;
+            return;
+        }
+        if clone_repo && let Some(p) = d.pr.clone() {
+            let dest = self.cfg.project_dirs.first().cloned().filter(|p| p.is_dir()).unwrap_or_else(home);
+            let cmd = format!("git clone {} && cd {}", pr::quote(&p.clone_url()), pr::quote(&p.repo));
+            let keep = self.active;
+            self.spawn(ctx, Launch { cwd: dest, command: Some(cmd), title: Some(format!("Clonando {}", p.repo)), ..Default::default() });
+            if !self.tabs.is_empty() {
+                self.active = keep.min(self.tabs.len() - 1);
+            }
+            d.error = Some("Clonando en una pestaña nueva. Cuando termine, pulsa «Buscar otra vez».".into());
+        }
+        if start
+            && let (Some(p), Some(repo)) = (d.pr.clone(), d.repo.clone())
+        {
+            d.error = None;
+            let src = (!d.source_branch.trim().is_empty()).then(|| d.source_branch.trim().to_string());
+            let target = d.target.trim().to_string();
+            let wt = d.use_worktree;
+            d.prepare_job = Some(git::Job::spawn(ctx, move || pr::prepare_review(&repo, &p, src.as_deref(), &target, wt)));
+        }
+        self.pr_dialog = Some(d);
+    }
+
+    /// Abre la pestaña de revisión (Copilot) o, si no hay agente, la de Claude que lo crea.
+    fn start_review(&mut self, ctx: &egui::Context, d: &PrDialog, prep: PreparedReview) {
+        let (Some(p), Some(repo)) = (d.pr.clone(), d.repo.clone()) else { return };
+        let target = d.target.trim().to_string();
+        match d.agent.clone() {
+            Some(agent_id) => self.launch_copilot_review(ctx, &p, &agent_id, &prep, &target),
+            None => {
+                let claude = self.agent_cmd_or(&self.cfg.bootstrap_agent.clone(), "claude");
+                // La instrucción va en una variable de entorno: así no se ve escrita entera en la terminal.
+                let cmd = format!("{claude} \"$MULTIWORKIA_PROMPT\"");
+                let env = vec![("MULTIWORKIA_PROMPT".to_string(), pr::bootstrap_prompt(&p, &prep.report))];
+                self.spawn(ctx, Launch {
+                    cwd: repo.clone(),
+                    agent: self.agent(&self.cfg.bootstrap_agent).map(|a| a.name.clone()),
+                    title: Some(format!("Crear revisor · {}", p.repo)),
+                    command: Some(cmd),
+                    env,
+                    handoff: Some(Handoff { pr: p, repo_root: repo, prepared: prep, target }),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    fn launch_copilot_review(&mut self, ctx: &egui::Context, p: &PrRef, agent_id: &str, prep: &PreparedReview, target: &str) {
+        let copilot = self.agent_cmd_or(&self.cfg.review_agent.clone(), "copilot");
+        let prompt = pr::review_prompt(p, target, prep.worktree.is_some(), &prep.report);
+        let cmd = format!("{copilot} --agent {} -i \"$MULTIWORKIA_PROMPT\"", pr::quote(agent_id));
+        self.spawn(ctx, Launch {
+            cwd: prep.dir.clone(),
+            agent: self.agent(&self.cfg.review_agent).map(|a| a.name.clone()),
+            title: Some(format!("PR #{} · {}", p.id, p.repo)),
+            command: Some(cmd),
+            env: vec![("MULTIWORKIA_PROMPT".to_string(), prompt)],
+            worktrees: prep.worktree.clone().into_iter().collect(),
+            review: Some(ReviewTab { pr: p.clone(), report: prep.report.clone(), notified: false, checked: None }),
+            ..Default::default()
+        });
+    }
+
+    /// Relevo Claude → Copilot y aviso de informe listo. Se llama desde `tick`.
+    fn check_reviews(&mut self, ctx: &egui::Context, now: Instant) {
+        let mut launches: Vec<(PrRef, String, PreparedReview, String)> = vec![];
+        let mut notes: Vec<(u64, String, String)> = vec![];
+        for t in &mut self.tabs {
+            if let Some(h) = &t.handoff
+                && t.handoff_checked.is_none_or(|c| now - c > Duration::from_secs(2))
+            {
+                t.handoff_checked = Some(now);
+                let settled = matches!(t.tracker.status, TabStatus::Done | TabStatus::Idle)
+                    && t.session.shared.since_last_output() > Duration::from_secs(3);
+                let agents = pr::find_review_agents(&h.repo_root);
+                if settled && let Some(a) = agents.iter().find(|a| a.id == "pr-reviewer").or(agents.first()) {
+                    pr::copy_copilot_setup(&h.repo_root, &h.prepared.dir);
+                    launches.push((h.pr.clone(), a.id.clone(), h.prepared.clone(), h.target.clone()));
+                    notes.push((
+                        t.id,
+                        format!("Agente «{}» creado", a.id),
+                        format!("Copilot empieza la revisión de la PR #{}", h.pr.id),
+                    ));
+                    t.handoff = None;
+                }
+            }
+            if let Some(r) = &mut t.review
+                && !r.notified
+                && r.checked.is_none_or(|c| now - c > Duration::from_secs(3))
+            {
+                r.checked = Some(now);
+                if r.report.is_file() {
+                    r.notified = true;
+                    notes.push((t.id, format!("Informe de la PR #{} listo", r.pr.id), display_dir(&r.report)));
+                }
+            }
+        }
+        let keep = self.tabs.get(self.active).map(|t| t.id);
+        for (p, id, prep, target) in launches {
+            self.launch_copilot_review(ctx, &p, &id, &prep, &target);
+        }
+        if let Some(id) = keep {
+            self.active = self.tabs.iter().position(|t| t.id == id).unwrap_or(self.active);
+        }
+        for (tab_id, title, text) in notes {
+            if self.cfg.notify_desktop {
+                notify::desktop(
+                    &format!("☕ {title}"),
+                    "MultiWorkIA",
+                    &text,
+                    self.cfg.notify_sound.then_some(self.cfg.sound_done.as_str()),
+                    &format!("multiworkia-{tab_id}"),
+                );
+            }
+            self.toasts.push(Toast { tab_id, title, text, approval: false, until: Instant::now() + Duration::from_secs(10) });
+        }
     }
 
     fn palette_items(&self) -> Vec<(String, Action)> {
@@ -2028,6 +2476,7 @@ impl App {
         for a in &self.cfg.agents {
             v.push((format!("{} en worktree nuevo (carpetas de esta pestaña)", a.name), Action::NewWorktree { agent: Some(a.name.clone()) }));
         }
+        v.push(("Revisar pull request…".into(), Action::ReviewPr));
         v.push(("Gestionar espacios de trabajo".into(), Action::OpenWorkspaceManager));
         if self.split_partner().is_some() {
             v.push(("Quitar pantalla dividida".into(), Action::Unsplit));
@@ -2165,6 +2614,18 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("Shell");
                         ui.add(egui::TextEdit::singleline(&mut c.shell).hint_text("vacío = $SHELL"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Carpetas donde buscar repos para revisar PRs");
+                        let mut text = c.project_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+                        if ui.add(egui::TextEdit::singleline(&mut text).desired_width(280.0)).changed() {
+                            c.project_dirs = text
+                                .split(',')
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| PathBuf::from(s.replacen('~', &home().to_string_lossy(), 1)))
+                                .collect();
+                        }
                     });
                     ui.checkbox(&mut c.option_as_meta, "La tecla ⌥ Opción + letra actúa como Meta (Alt)")
                         .on_hover_text("⌥+flechas, ⌥+borrar y ⌥+Enter funcionan siempre. Los números y símbolos (⌥2 = @ en teclado español) nunca se alteran.");
@@ -2326,6 +2787,7 @@ impl eframe::App for App {
             || self.confirm_close.is_some()
             || self.worktree_dialog.is_some()
             || self.remove_dialog.is_some()
+            || self.pr_dialog.is_some()
             || self.info.is_some();
         if !modal_open {
             self.handle_shortcuts(&ctx);
