@@ -36,6 +36,8 @@ pub struct Shared {
     last_input_ms: AtomicU64,
     /// ms desde `start` del inicio de la ráfaga de salida actual (0 = ninguna).
     burst_start_ms: AtomicU64,
+    /// ms desde `start` del último cambio de tamaño (el programa se redibuja entero).
+    last_resize_ms: AtomicU64,
 }
 
 impl Shared {
@@ -72,7 +74,10 @@ impl Shared {
         let now = self.now_ms();
         let last = self.last_output_ms.swap(now, Ordering::Relaxed);
         let last_input = self.last_input_ms.load(Ordering::Relaxed);
-        let is_echo = last_input != 0 && now.saturating_sub(last_input) < 250;
+        let last_resize = self.last_resize_ms.load(Ordering::Relaxed);
+        // El eco del teclado y el redibujado tras cambiar el tamaño no son "trabajo".
+        let is_echo = (last_input != 0 && now.saturating_sub(last_input) < 250)
+            || (last_resize != 0 && now.saturating_sub(last_resize) < 2000);
         let gap = now.saturating_sub(last);
         if is_echo {
             // El eco de lo que teclea el usuario no cuenta como "trabajo".
@@ -221,6 +226,9 @@ pub struct TermSession {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     size: (u16, u16),
+    /// Tamaño pedido que aún no se ha aplicado (se espera a que deje de cambiar).
+    pending_size: Option<((u16, u16), Instant)>,
+    ctx: egui::Context,
     pub cwd: Arc<Mutex<Option<PathBuf>>>,
     cwd_poll_inflight: Arc<AtomicBool>,
     last_cwd_poll: Option<Instant>,
@@ -272,6 +280,7 @@ impl TermSession {
             last_output_ms: AtomicU64::new(0),
             last_input_ms: AtomicU64::new(0),
             burst_start_ms: AtomicU64::new(0),
+            last_resize_ms: AtomicU64::new(0),
         });
 
         let config = Config { scrolling_history: 20_000, ..Config::default() };
@@ -319,6 +328,8 @@ impl TermSession {
             master: pair.master,
             child,
             size: (cols, rows),
+            pending_size: None,
+            ctx: ctx.clone(),
             cwd: Arc::new(Mutex::new(Some(opts.cwd.clone()))),
             cwd_poll_inflight: Arc::new(AtomicBool::new(false)),
             last_cwd_poll: None,
@@ -355,12 +366,30 @@ impl TermSession {
         }
     }
 
+    /// Pide un tamaño nuevo. Se aplica cuando lleva 150 ms sin cambiar, para no hacer que
+    /// los programas se redibujen en cada fotograma mientras se arrastra un divisor.
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: f32, cell_h: f32) {
         let cols = cols.max(2);
         let rows = rows.max(1);
         if (cols, rows) == self.size {
+            self.pending_size = None;
             return;
         }
+        match self.pending_size {
+            Some((sz, since)) if sz == (cols, rows) => {
+                if since.elapsed() < Duration::from_millis(150) {
+                    self.ctx.request_repaint_after(Duration::from_millis(160));
+                    return;
+                }
+            }
+            _ => {
+                self.pending_size = Some(((cols, rows), Instant::now()));
+                self.ctx.request_repaint_after(Duration::from_millis(160));
+                return;
+            }
+        }
+        self.pending_size = None;
+        self.shared.last_resize_ms.store(self.shared.now_ms(), Ordering::Relaxed);
         self.size = (cols, rows);
         let _ = self.master.resize(PtySize {
             rows,

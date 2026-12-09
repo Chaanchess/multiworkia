@@ -51,6 +51,8 @@ pub struct SavedTab {
     pub workspace: Option<String>,
     #[serde(default)]
     pub worktrees: Vec<WorktreeInfo>,
+    #[serde(default)]
+    pub show_changes: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,6 +65,8 @@ pub struct Config {
     pub agents: Vec<Agent>,
     pub recent_projects: Vec<PathBuf>,
     pub workspaces: Vec<Workspace>,
+    /// Dónde abre ⌘T las pestañas nuevas: "ask" (preguntar), "current" (carpeta actual) o "home".
+    pub new_tab_location: String,
 
     pub notify_desktop: bool,
     pub notify_sound: bool,
@@ -136,6 +140,7 @@ impl Default for Config {
             ],
             recent_projects: vec![],
             workspaces: vec![],
+            new_tab_location: "ask".into(),
             notify_desktop: true,
             notify_sound: true,
             bounce_dock: true,

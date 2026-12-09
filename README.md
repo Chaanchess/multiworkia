@@ -12,6 +12,8 @@ Terminal con pestañas escrita en Rust para tener **varias sesiones de Claude Co
   - el diff se actualiza cada 3 s;
   - preparar (＋) o quitar (−) archivos, **descartar** cambios (↺, con confirmación) y **commit** con mensaje (si no has preparado nada, hace commit de todo);
   - historial de commits, `CHANGELOG` y un **editor** con resaltado de sintaxis.
+- **Pantalla dividida** (⌘D): dos pestañas a la vez, una al lado de la otra, con divisor arrastrable (doble clic = mitad y mitad). Clic derecho en otra pestaña → *Ver al lado de la pestaña actual*.
+- **Abrir en VS Code**: los archivos del panel se abren en VS Code dentro de la ventana de su proyecto.
 - **☕** lanza o para `caffeinate -d`.
 - **Paleta de comandos** (⌘P), renombrar, duplicar y reiniciar pestañas, y **restaurar la sesión** al abrir (Claude con `claude --continue`, Copilot con `copilot --continue`).
 
@@ -33,19 +35,22 @@ Recomendado: `brew install terminal-notifier`, para que al pulsar un aviso se ab
 
 | Atajo | Acción |
 |---|---|
-| ⌘T | Nueva terminal en la carpeta de la pestaña actual |
-| ⌘⇧1 / ⌘⇧2 | Nuevo Claude / nuevo Copilot en la carpeta actual |
+| ⌘T | Nueva terminal: pregunta dónde (Enter = carpeta actual). Configurable en Ajustes |
+| ⌘⇧1 / ⌘⇧2 | Nuevo Claude / nuevo Copilot (pregunta dónde) |
+| ⌘D | Pantalla dividida con la pestaña anterior / quitarla |
 | ⌘W | Cerrar pestaña (pide confirmación si hay un agente abierto) |
 | ⌘1…⌘8, ⌘9 | Ir a la pestaña N / a la última |
 | ⌘⇧] / ⌘⇧[ , Ctrl+Tab | Pestaña siguiente / anterior |
 | **⌘J** | **Saltar a la siguiente pestaña que te necesita** |
-| ⌘E | Panel de cambios, commits y editor |
+| ⌘E | Panel de cambios, commits y editor de la pestaña actual (cada pestaña recuerda el suyo) |
 | ⌘P | Paleta: pestañas, proyectos, espacios, worktrees y acciones |
 | ⌘K | Limpiar el historial de la terminal |
 | ⌘+ / ⌘- / ⌘0 | Tamaño de letra |
 | ⌘, | Ajustes |
 | ⌘S | Guardar en el editor |
 | ⇧Enter | Nueva línea en Claude/Copilot sin enviar |
+
+Arrastra una pestaña para cambiarla de sitio (o clic derecho → ◀ Mover / Mover ▶). Debajo del título de cada pestaña se ve su rama de git; el botón «Cambios N» muestra siempre el número de cambios.
 
 ## Espacios de trabajo y worktrees
 

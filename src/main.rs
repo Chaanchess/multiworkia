@@ -18,7 +18,12 @@ fn main() -> eframe::Result {
             .with_title("MultiWorkIA")
             .with_app_id("multiworkia")
             .with_inner_size([1320.0, 840.0])
-            .with_min_inner_size([640.0, 400.0]),
+            .with_min_inner_size([640.0, 400.0])
+            // Sin esto eframe pone su propio logo en el Dock mientras la app está abierta.
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .expect("assets/icon.png no es un PNG válido"),
+            ),
         ..Default::default()
     };
     eframe::run_native("MultiWorkIA", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))

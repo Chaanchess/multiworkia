@@ -209,6 +209,33 @@ pub fn find_changelog(root: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Resumen rápido para mostrar siempre: rama del repo principal y número de cambios
+/// sumando todos los repos de las carpetas dadas.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GitSummary {
+    pub branch: Option<String>,
+    pub changes: usize,
+    pub is_repo: bool,
+}
+
+pub fn summary(dirs: &[PathBuf]) -> GitSummary {
+    let mut out = GitSummary::default();
+    let mut roots: Vec<PathBuf> = vec![];
+    for (i, d) in dirs.iter().enumerate() {
+        let Some(root) = repo_root(d) else { continue };
+        if roots.contains(&root) {
+            continue;
+        }
+        if i == 0 {
+            out.branch = branch(&root);
+            out.is_repo = true;
+        }
+        out.changes += status(&root).map(|v| v.len()).unwrap_or(0);
+        roots.push(root);
+    }
+    out
+}
+
 // ------------------------------------------------------------------------------------------
 // Acciones
 
@@ -534,6 +561,20 @@ mod tests {
         assert!(!info.path.exists());
         assert!(!branch_exists(&repo, "ia/claude-prueba"));
         assert!(!worktrees_dir(&repo).exists(), "carpeta de worktrees vacía eliminada");
+    }
+
+    #[test]
+    fn summary_counts_all_repos() {
+        let a = temp_repo("sum-a");
+        let b = temp_repo("sum-b");
+        std::fs::write(a.join("a.txt"), "cambio").unwrap();
+        std::fs::write(a.join("n.txt"), "nuevo").unwrap();
+        std::fs::write(b.join("x.txt"), "x").unwrap();
+        let s = summary(&[a.clone(), b.clone(), a.join("sub-inexistente")]);
+        assert_eq!(s.branch.as_deref(), Some("main"));
+        assert!(s.is_repo);
+        assert_eq!(s.changes, 3);
+        assert_eq!(summary(&[std::env::temp_dir()]).branch, None);
     }
 
     #[test]

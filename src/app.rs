@@ -33,7 +33,13 @@ pub struct Tab {
     pub workspace: Option<String>,
     /// Worktrees creados para esta pestaña.
     pub worktrees: Vec<WorktreeInfo>,
+    /// Panel de cambios abierto en esta pestaña.
+    pub show_changes: bool,
     seen_since: Option<Instant>,
+    /// Rama y número de cambios, actualizados en segundo plano.
+    git: std::sync::Arc<std::sync::Mutex<git::GitSummary>>,
+    git_inflight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    git_polled: Option<Instant>,
 }
 
 impl Tab {
@@ -63,14 +69,46 @@ impl Tab {
                 dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| display_dir(&dir))
             }
         };
-        let mut t = match &self.agent {
+        match &self.agent {
             Some(a) => format!("{a} · {base}"),
             None => base,
-        };
-        if let Some(wt) = self.worktrees.first() {
-            t.push_str(&format!(" ⎇ {}", wt.branch));
         }
-        t
+    }
+
+    pub fn git(&self) -> git::GitSummary {
+        self.git.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Texto de rama para mostrar ("⎇ main", o "🌿 rama" si es un worktree de la app).
+    pub fn branch_label(&self) -> Option<String> {
+        let b = self.git().branch?;
+        let wt = self.worktrees.iter().any(|w| w.branch == b);
+        Some(if wt { format!("🌿 {b}") } else { format!("⎇ {b}") })
+    }
+
+    /// Refresca rama y cambios en segundo plano cada `every`.
+    fn poll_git(&mut self, ctx: &egui::Context, every: Duration) {
+        use std::sync::atomic::Ordering as O;
+        if self.git_polled.is_some_and(|t| t.elapsed() < every) || self.git_inflight.swap(true, O::Relaxed) {
+            return;
+        }
+        self.git_polled = Some(Instant::now());
+        let dirs = self.all_dirs();
+        let slot = self.git.clone();
+        let flag = self.git_inflight.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let sum = git::summary(&dirs);
+            let changed = slot.lock().map(|mut g| {
+                let c = *g != sum;
+                *g = sum;
+                c
+            });
+            flag.store(false, O::Relaxed);
+            if changed.unwrap_or(false) {
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn launch(&self) -> Launch {
@@ -81,6 +119,7 @@ impl Tab {
             extra_dirs: self.extra_dirs.clone(),
             workspace: self.workspace.clone(),
             worktrees: self.worktrees.clone(),
+            show_changes: self.show_changes,
             resume: false,
         }
     }
@@ -99,6 +138,7 @@ pub struct Launch {
     pub extra_dirs: Vec<PathBuf>,
     pub workspace: Option<String>,
     pub worktrees: Vec<WorktreeInfo>,
+    pub show_changes: bool,
     /// Usar el comando de "reanudar" del agente (al restaurar la sesión).
     pub resume: bool,
 }
@@ -138,6 +178,21 @@ struct RemoveWorktreeDialog {
     delete_branch: bool,
 }
 
+/// Dos pestañas vistas a la vez, una al lado de la otra.
+struct Split {
+    left: u64,
+    right: u64,
+    /// Fracción del ancho para el panel izquierdo.
+    ratio: f32,
+}
+
+#[derive(Clone, PartialEq)]
+enum PaletteMode {
+    Commands,
+    /// Elegir dónde abrir una pestaña nueva (con el agente indicado).
+    NewTab { agent: Option<String> },
+}
+
 struct WorkspaceEditor {
     list: Vec<Workspace>,
     selected: usize,
@@ -151,6 +206,14 @@ enum Action {
     NewWorktree { agent: Option<String> },
     OpenWorkspaceManager,
     AddDirToTab(usize),
+    /// ⌘T / ⌘⇧N: según el ajuste, pregunta dónde o abre directamente.
+    NewTabShortcut { agent: Option<String> },
+    ToggleSplit,
+    SplitWith(usize),
+    Unsplit,
+    OpenInCode(usize),
+    /// Mueve la pestaña `from` a la posición `to`.
+    MoveTab { from: usize, to: usize },
     MergeWorktree(WorktreeInfo),
     RemoveWorktree(WorktreeInfo),
     PickFolder { agent: Option<String> },
@@ -194,7 +257,6 @@ pub struct App {
     next_id: u64,
     caffeine: Caffeine,
     changes: ChangesPanel,
-    show_changes: bool,
     settings: Option<SettingsDraft>,
     renaming: Option<(u64, String)>,
     confirm_close: Option<u64>,
@@ -212,6 +274,12 @@ pub struct App {
     remove_dialog: Option<RemoveWorktreeDialog>,
     ws_editor: Option<WorkspaceEditor>,
     info: Option<String>,
+    split: Option<Split>,
+    /// Pestaña que se está arrastrando en la barra para cambiarla de sitio.
+    tab_drag: Option<u64>,
+    /// Pestaña que estaba activa antes de la actual (para ⌘D).
+    prev_active: Option<u64>,
+    palette_mode: PaletteMode,
 }
 
 /// Consume un atajo comparando tanto la tecla lógica como la física: en teclados no ingleses
@@ -275,7 +343,6 @@ impl App {
             next_id: 1,
             caffeine: Caffeine::default(),
             changes: ChangesPanel::default(),
-            show_changes: false,
             settings: None,
             renaming: None,
             confirm_close: None,
@@ -292,10 +359,13 @@ impl App {
             remove_dialog: None,
             ws_editor: None,
             info: None,
+            split: None,
+            tab_drag: None,
+            prev_active: None,
+            palette_mode: PaletteMode::Commands,
             cfg,
         };
         app.changes.auto_refresh = true;
-        app.show_changes = app.cfg.show_changes_panel;
         if app.cfg.restore_session && !app.cfg.session.is_empty() {
             for saved in app.cfg.session.clone() {
                 let cwd = if saved.cwd.is_dir() { saved.cwd.clone() } else { home() };
@@ -307,6 +377,7 @@ impl App {
                     extra_dirs: saved.extra_dirs.into_iter().filter(|d| d.is_dir()).collect(),
                     workspace: saved.workspace,
                     worktrees: saved.worktrees.into_iter().filter(|w| w.path.is_dir()).collect(),
+                    show_changes: saved.show_changes,
                     resume: true,
                 });
             }
@@ -316,6 +387,32 @@ impl App {
             app.spawn(&cc.egui_ctx, Launch { cwd: home(), ..Default::default() });
         }
         app
+    }
+
+    fn select(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            if i != self.active {
+                self.prev_active = self.tabs.get(self.active).map(|t| t.id);
+            }
+            self.active = i;
+            self.focus_terminal = true;
+        }
+    }
+
+    /// Índices (izquierda, derecha) si la pestaña activa forma parte de la pantalla dividida.
+    fn split_panes(&self) -> Option<(usize, usize)> {
+        let sp = self.split.as_ref()?;
+        let l = self.tabs.iter().position(|t| t.id == sp.left)?;
+        let r = self.tabs.iter().position(|t| t.id == sp.right)?;
+        (self.active == l || self.active == r).then_some((l, r))
+    }
+
+    fn split_partner(&self) -> Option<usize> {
+        self.split_panes().map(|(l, r)| if self.active == l { r } else { l })
+    }
+
+    fn changes_visible(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| t.show_changes)
     }
 
     fn agent(&self, name: &str) -> Option<&Agent> {
@@ -352,7 +449,11 @@ impl App {
                     extra_dirs: l.extra_dirs,
                     workspace: l.workspace,
                     worktrees: l.worktrees,
+                    show_changes: l.show_changes,
                     seen_since: None,
+                    git: Default::default(),
+                    git_inflight: Default::default(),
+                    git_polled: None,
                 });
                 self.active = self.tabs.len() - 1;
                 self.focus_terminal = true;
@@ -470,9 +571,9 @@ impl App {
             extra_dirs: mapped[1..].to_vec(),
             workspace: d.workspace,
             worktrees: created,
+            show_changes: true,
             ..Default::default()
         });
-        self.show_changes = true;
     }
 
     fn close_tab(&mut self, idx: usize) {
@@ -481,6 +582,9 @@ impl App {
         }
         let mut tab = self.tabs.remove(idx);
         tab.session.kill();
+        if self.split.as_ref().is_some_and(|s| s.left == tab.id || s.right == tab.id) {
+            self.split = None;
+        }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
         } else if idx < self.active {
@@ -500,9 +604,9 @@ impl App {
                 extra_dirs: t.extra_dirs.clone(),
                 workspace: t.workspace.clone(),
                 worktrees: t.worktrees.clone(),
+                show_changes: t.show_changes,
             })
             .collect();
-        self.cfg.show_changes_panel = self.show_changes;
         self.cfg.save();
     }
 
@@ -519,6 +623,7 @@ impl App {
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             tab.session.tick_sync_timeout();
             tab.session.poll_cwd(Duration::from_secs(if i == self.active { 2 } else { 8 }));
+            tab.poll_git(ctx, Duration::from_secs(if i == self.active { 3 } else { 10 }));
             let exited = tab.session.is_exited();
             let tail = if exited { String::new() } else { tab.session.screen_tail(16) };
             let signal = self.patterns.classify(&tail);
@@ -612,7 +717,7 @@ impl App {
         // Primero los que llevan ⇧, para que ⌘⇧1 no se interprete como ⌘1.
         let agent_keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4];
         for (i, a) in self.cfg.agents.iter().enumerate().take(agent_keys.len()) {
-            on(agent_keys[i], true, true, Action::NewTab { cwd: None, agent: Some(a.name.clone()) });
+            on(agent_keys[i], true, true, Action::NewTabShortcut { agent: Some(a.name.clone()) });
         }
         if n > 0 {
             let next = (self.active + 1) % n;
@@ -629,7 +734,8 @@ impl App {
             on(Key::W, false, true, Action::Close(self.active));
             on(Key::K, false, true, Action::ClearScrollback);
         }
-        on(Key::T, false, true, Action::NewTab { cwd: None, agent: None });
+        on(Key::T, false, true, Action::NewTabShortcut { agent: None });
+        on(Key::D, false, true, Action::ToggleSplit);
         on(Key::E, false, true, Action::ToggleChanges);
         on(Key::J, false, true, Action::NextPending);
         on(Key::P, false, true, Action::OpenPalette);
@@ -654,6 +760,70 @@ impl App {
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::NewTab { cwd, agent } => self.new_tab(ctx, cwd, agent),
+            Action::NewTabShortcut { agent } => match self.cfg.new_tab_location.as_str() {
+                "current" => self.new_tab(ctx, None, agent),
+                "home" => self.new_tab(ctx, Some(home()), agent),
+                _ => {
+                    self.palette_mode = PaletteMode::NewTab { agent };
+                    self.palette = Some((String::new(), 0));
+                }
+            },
+            Action::ToggleSplit => {
+                if self.split_partner().is_some() {
+                    self.split = None;
+                    self.focus_terminal = true;
+                } else if let Some(cur) = self.tabs.get(self.active).map(|t| t.id) {
+                    let partner = self
+                        .prev_active
+                        .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+                        .filter(|&i| i != self.active)
+                        .or_else(|| (self.tabs.len() > 1).then(|| (self.active + 1) % self.tabs.len()));
+                    match partner {
+                        Some(p) => {
+                            let other = self.tabs[p].id;
+                            self.split = Some(Split { left: cur, right: other, ratio: 0.5 });
+                        }
+                        None => {
+                            // Solo hay una pestaña: abrimos otra terminal en la misma carpeta.
+                            self.new_tab(ctx, None, None);
+                            if let Some(new_id) = self.tabs.last().map(|t| t.id).filter(|&id| id != cur) {
+                                self.split = Some(Split { left: cur, right: new_id, ratio: 0.5 });
+                            }
+                        }
+                    }
+                    self.focus_terminal = true;
+                }
+            }
+            Action::SplitWith(i) => {
+                if let (Some(cur), Some(other)) = (self.tabs.get(self.active).map(|t| t.id), self.tabs.get(i).map(|t| t.id))
+                    && cur != other
+                {
+                    self.split = Some(Split { left: cur, right: other, ratio: 0.5 });
+                    self.focus_terminal = true;
+                }
+            }
+            Action::MoveTab { from, to } => {
+                if from < self.tabs.len() && from != to {
+                    let active_id = self.tabs.get(self.active).map(|t| t.id);
+                    let tab = self.tabs.remove(from);
+                    let to = to.min(self.tabs.len());
+                    self.tabs.insert(to, tab);
+                    if let Some(id) = active_id {
+                        self.active = self.tabs.iter().position(|t| t.id == id).unwrap_or(0);
+                    }
+                }
+            }
+            Action::Unsplit => {
+                self.split = None;
+                self.focus_terminal = true;
+            }
+            Action::OpenInCode(i) => {
+                if let Some(t) = self.tabs.get(i) {
+                    let dir = t.dir();
+                    let root = git::repo_root(&dir).unwrap_or(dir);
+                    crate::changes::open_in_code(None, &root);
+                }
+            }
             Action::OpenWorkspace { name, agent, worktree } => self.open_workspace(ctx, &name, agent, worktree),
             Action::NewWorktree { agent } => {
                 let dirs = self.tabs.get(self.active).map(|t| t.all_dirs()).unwrap_or_default();
@@ -731,12 +901,7 @@ impl App {
                     self.new_tab(ctx, Some(dir), agent);
                 }
             }
-            Action::Select(i) => {
-                if i < self.tabs.len() {
-                    self.active = i;
-                    self.focus_terminal = true;
-                }
-            }
+            Action::Select(i) => self.select(i),
             Action::Close(i) => {
                 if let Some(t) = self.tabs.get_mut(i) {
                     let running_agent = t.agent.is_some() && !t.session.is_exited();
@@ -783,8 +948,9 @@ impl App {
             }
             Action::ToggleCaffeine => self.caffeine.toggle(),
             Action::ToggleChanges => {
-                self.show_changes = !self.show_changes;
-                if !self.show_changes {
+                let Some(t) = self.tabs.get_mut(self.active) else { return };
+                t.show_changes = !t.show_changes;
+                if !t.show_changes {
                     self.focus_terminal = true;
                 }
             }
@@ -822,7 +988,10 @@ impl App {
                 self.cfg.font_size = Config::default().font_size;
                 self.cfg.save();
             }
-            Action::OpenPalette => self.palette = Some((String::new(), 0)),
+            Action::OpenPalette => {
+                self.palette_mode = PaletteMode::Commands;
+                self.palette = Some((String::new(), 0));
+            }
         }
     }
 
@@ -831,19 +1000,35 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let time = ui.input(|i| i.time);
+        let split_partner = self.split_partner();
+        let n_tabs = self.tabs.len();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.add_space(6.0);
+            let mut tab_rects: Vec<Rect> = Vec::with_capacity(self.tabs.len());
             for (i, tab) in self.tabs.iter().enumerate() {
                 let active = i == self.active;
                 let title = tab.title();
+                let branch = tab.branch_label();
                 let font = FontId::proportional(13.0);
-                let galley = ui.painter().layout_no_wrap(title.clone(), font.clone(), theme::FG);
-                let w = (galley.size().x + 58.0).clamp(110.0, 260.0);
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+                let small = FontId::proportional(10.5);
+                let tw = ui.painter().layout_no_wrap(title.clone(), font.clone(), theme::FG).size().x;
+                let bw = branch
+                    .as_ref()
+                    .map(|b| ui.painter().layout_no_wrap(b.clone(), small.clone(), theme::FG).size().x)
+                    .unwrap_or(0.0);
+                let w = (tw.max(bw) + 58.0).clamp(110.0, 260.0);
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click_and_drag());
+                tab_rects.push(rect);
+                if resp.drag_started() {
+                    self.tab_drag = Some(tab.id);
+                }
+                let dragging_this = self.tab_drag == Some(tab.id) && resp.dragged();
                 let hovered = resp.hovered();
                 let p = ui.painter();
-                let bg = if active {
+                let bg = if dragging_this {
+                    theme::BORDER
+                } else if active {
                     theme::TAB_ACTIVE_BG
                 } else if hovered {
                     theme::TAB_HOVER_BG
@@ -851,20 +1036,32 @@ impl App {
                     theme::TAB_BAR_BG
                 };
                 p.rect_filled(rect, CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, bg);
-                if active {
+                let is_partner = split_partner == Some(i);
+                if active || is_partner {
+                    let c = if active { theme::ACCENT } else { theme::ACCENT.gamma_multiply(0.45) };
                     p.line_segment(
                         [rect.left_top() + vec2(8.0, 0.5), rect.right_top() + vec2(-8.0, 0.5)],
-                        Stroke::new(2.0, theme::ACCENT),
+                        Stroke::new(2.0, c),
                     );
                 }
                 // Indicador de estado
                 let dot_c = pos2(rect.left() + 14.0, rect.center().y);
                 paint_status(p, dot_c, tab.tracker.status, time);
-                // Título (recortado)
+                // Título y, debajo, la rama (recortados)
                 let max_w = rect.width() - 50.0;
                 let text_color = if active { theme::FG } else { theme::MUTED };
                 let shown = elide(ui, &title, &font, max_w);
-                p.text(pos2(rect.left() + 26.0, rect.center().y), Align2::LEFT_CENTER, shown, font, text_color);
+                match &branch {
+                    Some(b) => {
+                        p.text(pos2(rect.left() + 26.0, rect.center().y - 6.5), Align2::LEFT_CENTER, shown, font, text_color);
+                        let bc = if active { theme::ACCENT } else { theme::ACCENT.gamma_multiply(0.6) };
+                        let b = elide(ui, b, &small, max_w);
+                        p.text(pos2(rect.left() + 26.0, rect.center().y + 7.5), Align2::LEFT_CENTER, b, small, bc);
+                    }
+                    None => {
+                        p.text(pos2(rect.left() + 26.0, rect.center().y), Align2::LEFT_CENTER, shown, font, text_color);
+                    }
+                }
                 // Botón cerrar
                 let close_rect = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(16.0, 16.0));
                 let close_resp = ui.interact(close_rect, ui.scope_id().with(("close", tab.id)), Sense::click());
@@ -908,6 +1105,35 @@ impl App {
                         self.pending_actions.push(Action::AddDirToTab(i));
                         ui.close();
                     }
+                    if ui.button("Abrir el proyecto en VS Code").clicked() {
+                        self.pending_actions.push(Action::OpenInCode(i));
+                        ui.close();
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(i > 0, egui::Button::new("◀ Mover")).on_hover_text("Mover a la izquierda").clicked() {
+                            self.pending_actions.push(Action::MoveTab { from: i, to: i - 1 });
+                            ui.close();
+                        }
+                        if ui.add_enabled(i + 1 < n_tabs, egui::Button::new("Mover ▶")).on_hover_text("Mover a la derecha").clicked() {
+                            self.pending_actions.push(Action::MoveTab { from: i, to: i + 1 });
+                            ui.close();
+                        }
+                    });
+                    ui.separator();
+                    if split_partner == Some(i) || (active && split_partner.is_some()) {
+                        if ui.button("Quitar pantalla dividida").clicked() {
+                            self.pending_actions.push(Action::Unsplit);
+                            ui.close();
+                        }
+                    } else if !active {
+                        if ui.button(format!("Ver al lado de la pestaña actual  ({})", kbd(Key::D, false))).clicked() {
+                            self.pending_actions.push(Action::SplitWith(i));
+                            ui.close();
+                        }
+                    } else if ui.button(format!("Dividir pantalla  ({})", kbd(Key::D, false))).clicked() {
+                        self.pending_actions.push(Action::ToggleSplit);
+                        ui.close();
+                    }
                     for wt in &tab.worktrees {
                         ui.separator();
                         if ui.button(format!("🌿 Fusionar «{}» en {}", wt.branch, wt.base_branch)).clicked() {
@@ -930,6 +1156,41 @@ impl App {
                     }
                 });
             }
+            // Arrastrar para reordenar: marca dónde caerá y mueve al soltar.
+            if let Some(drag_id) = self.tab_drag {
+                let from = self.tabs.iter().position(|t| t.id == drag_id);
+                let pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+                let down = ui.input(|i| i.pointer.primary_down());
+                match (from, pos) {
+                    (Some(from), Some(pos)) if !tab_rects.is_empty() => {
+                        let to_slot = tab_rects.iter().filter(|r| r.center().x < pos.x).count();
+                        let target = if to_slot > from { to_slot - 1 } else { to_slot };
+                        if down {
+                            if target != from {
+                                let x = if to_slot < tab_rects.len() {
+                                    tab_rects[to_slot].left() - 1.0
+                                } else {
+                                    tab_rects.last().unwrap().right() + 1.0
+                                };
+                                let y0 = tab_rects[0].top() + 2.0;
+                                let y1 = tab_rects[0].bottom() - 2.0;
+                                ui.painter().line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(3.0, theme::ACCENT));
+                            }
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        } else {
+                            if target != from {
+                                self.pending_actions.push(Action::MoveTab { from, to: target });
+                            }
+                            self.tab_drag = None;
+                        }
+                    }
+                    _ => {
+                        if !down {
+                            self.tab_drag = None;
+                        }
+                    }
+                }
+            }
             ui.add_space(4.0);
             self.new_tab_menu(ui);
 
@@ -938,10 +1199,14 @@ impl App {
                 if ui.add(egui::Button::new(RichText::new("⚙").size(16.0)).frame(false)).on_hover_text(format!("Ajustes ({})", kbd(Key::Comma, false))).clicked() {
                     self.pending_actions.push(Action::OpenSettings);
                 }
-                let n = self.changes.changes_count();
-                let label = if n > 0 { format!("⎇ Cambios {n}") } else { "⎇ Cambios".to_string() };
+                let n = if self.changes_visible() {
+                    self.changes.changes_count()
+                } else {
+                    self.tabs.get(self.active).map(|t| t.git().changes).unwrap_or(0)
+                };
+                let label = if n > 0 { format!("Cambios {n}") } else { "Cambios".to_string() };
                 if ui
-                    .selectable_label(self.show_changes, RichText::new(label).size(13.0))
+                    .selectable_label(self.changes_visible(), RichText::new(label).size(13.0))
                     .on_hover_text(format!("Panel de cambios, diff y editor ({})", kbd(Key::E, false)))
                     .clicked()
                 {
@@ -979,7 +1244,7 @@ impl App {
         let recents: Vec<PathBuf> = self.cfg.recent_projects.iter().filter(|p| p.is_dir()).take(10).cloned().collect();
         let resp = ui.menu_button(RichText::new(" + ").size(16.0), |ui| {
             ui.set_min_width(240.0);
-            if ui.button(format!("Terminal aquí    {}", kbd(Key::T, false))).clicked() {
+            if ui.button("Terminal aquí").clicked() {
                 self.pending_actions.push(Action::NewTab { cwd: None, agent: None });
                 ui.close();
             }
@@ -989,6 +1254,10 @@ impl App {
                     self.pending_actions.push(Action::NewTab { cwd: None, agent: Some(a.name.clone()) });
                     ui.close();
                 }
+            }
+            if ui.button(format!("◫ Dividir pantalla    {}", kbd(Key::D, false))).clicked() {
+                self.pending_actions.push(Action::ToggleSplit);
+                ui.close();
             }
             ui.menu_button("🌿 En worktree nuevo", |ui| {
                 ui.label(RichText::new("Rama y copia aparte de las carpetas de esta pestaña").color(theme::MUTED).size(11.0));
@@ -1082,8 +1351,8 @@ impl App {
                     ui.label(RichText::new(format!("+{} carpetas", tab.extra_dirs.len())).size(12.0).color(theme::FG));
                 }
                 ui.label(RichText::new(display_dir(&tab.dir())).size(12.0).color(theme::MUTED).monospace());
-                if let Some(b) = self.changes.branch() {
-                    ui.label(RichText::new(format!("⎇ {b}")).size(12.0).color(theme::ACCENT));
+                if let Some(b) = tab.branch_label() {
+                    ui.label(RichText::new(b).size(12.5).strong().color(theme::ACCENT));
                 }
                 let (c, r) = tab.session.size();
                 ui.label(RichText::new(format!("{c}×{r}")).size(11.0).color(theme::STATUS_IDLE));
@@ -1091,9 +1360,10 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
                 let hints = format!(
-                    "{} paleta · {} nueva · {} cambios · {} pendiente",
+                    "{} paleta · {} nueva · {} dividir · {} cambios · {} pendiente",
                     kbd(Key::P, false),
                     kbd(Key::T, false),
+                    kbd(Key::D, false),
                     kbd(Key::E, false),
                     kbd(Key::J, false)
                 );
@@ -1110,44 +1380,155 @@ impl App {
             self.welcome(ui);
             return;
         }
+        const HEADER: f32 = 26.0;
+        const DIV: f32 = 6.0;
         let request_focus = std::mem::take(&mut self.focus_terminal)
             && self.settings.is_none()
             && self.palette.is_none()
             && self.renaming.is_none()
             && self.ws_editor.is_none()
             && self.worktree_dialog.is_none();
-        // Todas las pestañas comparten tamaño: así las de segundo plano no se reorganizan al mirarlas.
-        let (cols, rows, cell) = view::grid_for(ui.ctx(), ui.available_rect_before_wrap(), self.cfg.font_size);
-        self.grid = Some((cols, rows));
-        for t in &mut self.tabs {
-            t.session.resize(cols, rows, cell.x, cell.y);
-        }
-        let opts = ViewOptions { font_size: self.cfg.font_size, option_as_meta: self.cfg.option_as_meta, request_focus };
-        let idx = self.active.min(self.tabs.len() - 1);
-        let tab = &mut self.tabs[idx];
-        let exited = tab.tracker.status == TabStatus::Exited;
-        let resp = view::show(ui, &mut tab.session, &mut tab.view, &opts);
+        self.active = self.active.min(self.tabs.len() - 1);
+        let full = ui.available_rect_before_wrap();
+        let ctx = ui.ctx().clone();
 
-        if exited {
-            let r = resp.rect;
-            let banner = Rect::from_min_size(pos2(r.left() + 12.0, r.bottom() - 52.0), vec2(r.width() - 24.0, 40.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(banner));
-            egui::Frame::new()
-                .fill(Color32::from_rgb(0x2a, 0x1f, 0x22))
-                .stroke(Stroke::new(1.0, theme::STATUS_EXITED))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(8)
-                .show(&mut child, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("El proceso de esta pestaña ha terminado.").color(theme::FG));
-                        if ui.button("↻ Reiniciar").clicked() {
-                            self.pending_actions.push(Action::Restart(idx));
+        // Rectángulos de los paneles visibles.
+        let panes: Vec<(usize, Rect)> = match (self.split_panes(), self.split.as_ref()) {
+            (Some((l, r)), Some(sp)) => {
+                let lw = ((full.width() - DIV) * sp.ratio).round();
+                let left = Rect::from_min_size(full.min, vec2(lw, full.height()));
+                let right = Rect::from_min_max(pos2(left.right() + DIV, full.top()), full.max);
+                vec![(l, left), (r, right)]
+            }
+            _ => vec![(self.active, full)],
+        };
+        let split = panes.len() == 2;
+        let body = |r: Rect| if split { Rect::from_min_max(r.min + vec2(0.0, HEADER), r.max) } else { r };
+
+        // Tamaño de cada pestaña: las visibles, el de su panel; las demás, el de la vista normal
+        // (contando si tienen su propio panel de cambios abierto). Así no se reorganizan al mirarlas.
+        let active_panel = self.tabs[self.active].show_changes;
+        let panel_w = self.cfg.changes_panel_width + 1.0;
+        let (gc, gr, _) = view::grid_for(&ctx, full, self.cfg.font_size);
+        self.grid = Some((gc, gr));
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            let rect = match panes.iter().find(|(pi, _)| *pi == i) {
+                Some((_, r)) => body(*r),
+                None => {
+                    let mut r = full;
+                    if t.show_changes != active_panel {
+                        r.max.x += if active_panel { panel_w } else { -panel_w };
+                    }
+                    r
+                }
+            };
+            let (c, rows, cell) = view::grid_for(&ctx, rect, self.cfg.font_size);
+            t.session.resize(c, rows, cell.x, cell.y);
+        }
+
+        // Divisor arrastrable
+        if split {
+            let div = Rect::from_min_max(pos2(panes[0].1.right(), full.top()), pos2(panes[1].1.left(), full.bottom()));
+            let resp = ui
+                .interact(div, ui.scope_id().with("split_divider"), Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            if resp.dragged()
+                && let (Some(pos), Some(sp)) = (resp.interact_pointer_pos(), self.split.as_mut())
+            {
+                sp.ratio = ((pos.x - full.left()) / full.width()).clamp(0.2, 0.8);
+            }
+            if resp.double_clicked()
+                && let Some(sp) = self.split.as_mut()
+            {
+                sp.ratio = 0.5;
+            }
+            let color = if resp.hovered() || resp.dragged() { theme::ACCENT } else { theme::BORDER };
+            ui.painter().rect_filled(div, CornerRadius::ZERO, theme::TAB_BAR_BG);
+            ui.painter().line_segment([div.center_top(), div.center_bottom()], Stroke::new(1.0, color));
+        }
+
+        let time = ui.input(|i| i.time);
+        for (idx, rect) in panes {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("pane", self.tabs[idx].id)));
+            let is_active = idx == self.active;
+            if split {
+                let hr = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER));
+                let hresp = child.allocate_rect(hr, Sense::click());
+                let p = child.painter();
+                p.rect_filled(hr, CornerRadius::ZERO, if is_active { theme::TAB_ACTIVE_BG } else { theme::TAB_BAR_BG });
+                p.line_segment(
+                    [hr.left_bottom(), hr.right_bottom()],
+                    Stroke::new(if is_active { 2.0 } else { 1.0 }, if is_active { theme::ACCENT } else { theme::BORDER }),
+                );
+                let tab = &self.tabs[idx];
+                paint_status(p, pos2(hr.left() + 14.0, hr.center().y), tab.tracker.status, time);
+                let font = FontId::proportional(12.5);
+                let full_title = match tab.branch_label() {
+                    Some(b) => format!("{}   {b}", tab.title()),
+                    None => tab.title(),
+                };
+                let title = elide(&child, &full_title, &font, hr.width() - 60.0);
+                p.text(
+                    pos2(hr.left() + 26.0, hr.center().y),
+                    Align2::LEFT_CENTER,
+                    title,
+                    font,
+                    if is_active { theme::FG } else { theme::MUTED },
+                );
+                let close = Rect::from_center_size(pos2(hr.right() - 14.0, hr.center().y), vec2(18.0, 18.0));
+                let cresp = child
+                    .interact(close, child.scope_id().with(("pane_close", tab.id)), Sense::click())
+                    .on_hover_text("Quitar pantalla dividida (⌘D)");
+                if cresp.hovered() {
+                    child.painter().rect_filled(close, CornerRadius::same(4), theme::BORDER);
+                }
+                child.painter().text(close.center(), Align2::CENTER_CENTER, "×", FontId::proportional(14.0), theme::MUTED);
+                if cresp.clicked() {
+                    // Cerrar este panel: se queda la otra pestaña a pantalla completa.
+                    self.split = None;
+                    if idx == self.active {
+                        if let Some(p) = self.prev_active.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
+                            self.active = p;
                         }
-                        if ui.button("Cerrar pestaña").clicked() {
-                            self.pending_actions.push(Action::CloseForce(idx));
-                        }
+                    }
+                    self.focus_terminal = true;
+                } else if hresp.clicked() && !is_active {
+                    self.select(idx);
+                }
+            }
+            let opts = ViewOptions {
+                font_size: self.cfg.font_size,
+                option_as_meta: self.cfg.option_as_meta,
+                request_focus: request_focus && is_active,
+            };
+            let mut body_ui = child.new_child(egui::UiBuilder::new().max_rect(body(rect)));
+            let tab = &mut self.tabs[idx];
+            let exited = tab.tracker.status == TabStatus::Exited;
+            let resp = view::show(&mut body_ui, &mut tab.session, &mut tab.view, &opts);
+            if (resp.clicked() || resp.drag_started()) && !is_active {
+                self.select(idx);
+            }
+            if exited {
+                let r = resp.rect;
+                let banner = Rect::from_min_size(pos2(r.left() + 12.0, r.bottom() - 52.0), vec2(r.width() - 24.0, 40.0));
+                let mut bchild = body_ui.new_child(egui::UiBuilder::new().max_rect(banner));
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x2a, 0x1f, 0x22))
+                    .stroke(Stroke::new(1.0, theme::STATUS_EXITED))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(8)
+                    .show(&mut bchild, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("El proceso de esta pestaña ha terminado.").color(theme::FG));
+                            if ui.button("↻ Reiniciar").clicked() {
+                                self.pending_actions.push(Action::Restart(idx));
+                            }
+                            if ui.button("Cerrar pestaña").clicked() {
+                                self.pending_actions.push(Action::CloseForce(idx));
+                            }
+                        });
                     });
-                });
+            }
         }
     }
 
@@ -1159,7 +1540,7 @@ impl App {
             ui.label(RichText::new("Varias sesiones de IA, un solo sitio.").color(theme::MUTED));
             ui.add_space(16.0);
             if ui.button(RichText::new(format!("Nueva terminal   {}", kbd(Key::T, false))).size(15.0)).clicked() {
-                self.pending_actions.push(Action::NewTab { cwd: None, agent: None });
+                self.pending_actions.push(Action::NewTabShortcut { agent: None });
             }
             for a in self.cfg.agents.clone() {
                 if ui.button(RichText::new(format!("{} en carpeta…", a.name)).size(15.0)).clicked() {
@@ -1589,7 +1970,32 @@ impl App {
         }
     }
 
+    fn new_tab_items(&self, agent: &Option<String>) -> Vec<(String, Action)> {
+        let what = agent.clone().unwrap_or_else(|| "Terminal".into());
+        let mut v = vec![];
+        if let Some(t) = self.tabs.get(self.active) {
+            let d = t.dir();
+            v.push((format!("{what} aquí: {}", display_dir(&d)), Action::NewTab { cwd: Some(d), agent: agent.clone() }));
+        }
+        v.push((format!("{what} en la carpeta personal (~)"), Action::NewTab { cwd: Some(home()), agent: agent.clone() }));
+        for w in &self.cfg.workspaces {
+            v.push((
+                format!("{what} en el espacio {}", w.name),
+                Action::OpenWorkspace { name: w.name.clone(), agent: agent.clone(), worktree: false },
+            ));
+        }
+        for dir in self.cfg.recent_projects.iter().filter(|p| p.is_dir()) {
+            v.push((format!("{what} en {}", display_dir(dir)), Action::NewTab { cwd: Some(dir.clone()), agent: agent.clone() }));
+        }
+        v.push((format!("{what} en otra carpeta…"), Action::PickFolder { agent: agent.clone() }));
+        v.push((format!("{what} en worktree nuevo (carpetas de esta pestaña)"), Action::NewWorktree { agent: agent.clone() }));
+        v
+    }
+
     fn palette_items(&self) -> Vec<(String, Action)> {
+        if let PaletteMode::NewTab { agent } = &self.palette_mode {
+            return self.new_tab_items(agent);
+        }
         let mut v = vec![];
         for (i, t) in self.tabs.iter().enumerate() {
             v.push((format!("Ir a pestaña: {}  ({})", t.title(), t.tracker.status.label()), Action::Select(i)));
@@ -1623,6 +2029,17 @@ impl App {
             v.push((format!("{} en worktree nuevo (carpetas de esta pestaña)", a.name), Action::NewWorktree { agent: Some(a.name.clone()) }));
         }
         v.push(("Gestionar espacios de trabajo".into(), Action::OpenWorkspaceManager));
+        if self.split_partner().is_some() {
+            v.push(("Quitar pantalla dividida".into(), Action::Unsplit));
+        }
+        for (i, t) in self.tabs.iter().enumerate() {
+            if i != self.active {
+                v.push((format!("Pantalla dividida con: {}", t.title()), Action::SplitWith(i)));
+            }
+        }
+        if !self.tabs.is_empty() {
+            v.push(("Abrir el proyecto en VS Code".into(), Action::OpenInCode(self.active)));
+        }
         if !self.tabs.is_empty() {
             v.push(("Añadir carpeta a esta sesión".into(), Action::AddDirToTab(self.active)));
         }
@@ -1671,11 +2088,21 @@ impl App {
         if esc {
             close = true;
         }
+        let hint = match &self.palette_mode {
+            PaletteMode::NewTab { agent } => format!(
+                "¿Dónde abro {}? Escribe para filtrar · Enter",
+                agent.as_deref().map(|a| format!("{a}")).unwrap_or_else(|| "la terminal".into())
+            ),
+            PaletteMode::Commands => "Escribe un comando, una pestaña o un proyecto…".into(),
+        };
         let modal = egui::Modal::new(egui::Id::unique("palette")).show(ctx, |ui| {
-            ui.set_width(520.0);
+            ui.set_width(560.0);
+            if matches!(self.palette_mode, PaletteMode::NewTab { .. }) {
+                ui.label(RichText::new("Nueva pestaña").strong());
+            }
             let r = ui.add(
                 egui::TextEdit::singleline(&mut query)
-                    .hint_text("Escribe un comando, una pestaña o un proyecto…")
+                    .hint_text(hint.as_str())
                     .desired_width(f32::INFINITY),
             );
             r.request_focus();
@@ -1742,6 +2169,19 @@ impl App {
                     ui.checkbox(&mut c.option_as_meta, "La tecla ⌥ Opción + letra actúa como Meta (Alt)")
                         .on_hover_text("⌥+flechas, ⌥+borrar y ⌥+Enter funcionan siempre. Los números y símbolos (⌥2 = @ en teclado español) nunca se alteran.");
                     ui.checkbox(&mut c.restore_session, "Restaurar las pestañas al abrir la app");
+                    ui.horizontal(|ui| {
+                        ui.label("Las pestañas nuevas (⌘T, ⌘⇧1…) se abren en");
+                        let label = match c.new_tab_location.as_str() {
+                            "current" => "la carpeta de la pestaña actual",
+                            "home" => "la carpeta personal",
+                            _ => "preguntar cada vez",
+                        };
+                        egui::ComboBox::from_id_salt("new_tab_loc").selected_text(label).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut c.new_tab_location, "ask".to_string(), "preguntar cada vez");
+                            ui.selectable_value(&mut c.new_tab_location, "current".to_string(), "la carpeta de la pestaña actual");
+                            ui.selectable_value(&mut c.new_tab_location, "home".to_string(), "la carpeta personal");
+                        });
+                    });
 
                     ui.add_space(8.0);
                     ui.heading("Agentes");
@@ -1906,13 +2346,17 @@ impl eframe::App for App {
             .get(self.active)
             .map(|t| (t.all_dirs(), t.worktrees.clone()))
             .unwrap_or_default();
-        self.changes.sync(&ctx, dirs, worktrees, self.show_changes);
-        if self.show_changes {
+        let visible = self.changes_visible();
+        self.changes.sync(&ctx, dirs, worktrees, visible);
+        if visible {
             let mut open = true;
+            // Como mucho el 70 % de la ventana, para que siempre se vea la terminal.
+            let max_w = (ctx.content_rect().width() * 0.7).max(340.0);
             let resp = egui::Panel::right("changes")
                 .resizable(true)
-                .default_size(self.cfg.changes_panel_width)
+                .default_size(self.cfg.changes_panel_width.clamp(320.0, max_w))
                 .min_size(320.0)
+                .max_size(max_w)
                 .frame(egui::Frame::new().fill(theme::PANEL_BG).inner_margin(10).stroke(Stroke::new(1.0, theme::BORDER)))
                 .show(ui, |ui| self.changes.ui(ui, &mut open));
             self.cfg.changes_panel_width = resp.response.rect.width();

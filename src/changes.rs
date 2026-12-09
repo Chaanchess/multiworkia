@@ -291,10 +291,6 @@ impl ChangesPanel {
         self.repos.iter().map(|r| r.files.len()).sum()
     }
 
-    /// Rama del repo principal (para la barra de estado).
-    pub fn branch(&self) -> Option<&str> {
-        self.repos.first().and_then(|r| r.branch.as_deref())
-    }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, open: &mut bool) {
         let ctx = ui.ctx().clone();
@@ -520,6 +516,8 @@ impl ChangesPanel {
                                 egui::TextFormat::simple(FontId::proportional(11.5), theme::MUTED),
                             );
                         }
+                        // Recortamos para que una ruta larga no ensanche el panel.
+                        job.wrap = egui::text::TextWrapping::truncate_at_width((ui.available_width() - 64.0).max(60.0));
                         let r = ui.selectable_label(sel, job);
                         let r = if f.staged() { r.on_hover_text("● = preparado para commit") } else { r };
                         if r.clicked() {
@@ -543,6 +541,13 @@ impl ChangesPanel {
                         r.context_menu(|ui| {
                             if !f.deleted() && ui.button("Abrir en el editor").clicked() {
                                 open_file = repo.root.as_ref().map(|root| root.join(&f.path));
+                                ui.close();
+                            }
+                            if !f.deleted()
+                                && let Some(root) = repo.root.as_ref()
+                                && ui.button("Abrir en VS Code").clicked()
+                            {
+                                open_in_code(Some(root), &root.join(&f.path));
                                 ui.close();
                             }
                             if ui.button("Copiar ruta").clicked() {
@@ -615,8 +620,8 @@ impl ChangesPanel {
     }
 
     fn diff_header(&mut self, ui: &mut egui::Ui) {
+        ui.add(egui::Label::new(RichText::new(&self.diff_title).strong()).truncate());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&self.diff_title).strong());
             if let Some(d) = &self.diff {
                 ui.label(RichText::new(format!("+{}", d.added)).color(theme::DIFF_ADD_FG));
                 ui.label(RichText::new(format!("−{}", d.removed)).color(theme::DIFF_DEL_FG));
@@ -630,8 +635,8 @@ impl ChangesPanel {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let full = root.join(&p);
                     if full.is_file() {
-                        if ui.small_button("Abrir externo").clicked() {
-                            open_external(&full);
+                        if ui.small_button("Abrir en VS Code").on_hover_text("Abre el proyecto en VS Code con este archivo").clicked() {
+                            open_in_code(Some(&root), &full);
                         }
                         if ui.small_button("✎ Editar").clicked() {
                             self.open_in_editor(full);
@@ -726,7 +731,8 @@ impl ChangesPanel {
                     0.0,
                     egui::TextFormat::simple(FontId::proportional(11.5), theme::MUTED),
                 );
-                if ui.selectable_label(sel, job).clicked() {
+                job.wrap = egui::text::TextWrapping::truncate_at_width(ui.available_width().max(60.0));
+                if ui.selectable_label(sel, job).on_hover_text(&c.subject).clicked() {
                     pick = Some(c.hash.clone());
                 }
             }
@@ -751,6 +757,50 @@ impl ChangesPanel {
 pub fn open_external(path: &Path) {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let _ = std::process::Command::new(opener).arg(path).spawn();
+}
+
+/// Ejecutable `code` de VS Code. Una app abierta desde el Finder no tiene el PATH del usuario,
+/// así que se busca también dentro del propio VS Code.
+fn code_cli() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![
+        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code".into(),
+        "/opt/homebrew/bin/code".into(),
+        "/usr/local/bin/code".into(),
+        "/usr/bin/code".into(),
+        "/snap/bin/code".into(),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        candidates.insert(1, home.join("Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Abre `file` en VS Code dentro de la ventana de su proyecto (`root`): si ese proyecto ya está
+/// abierto se reutiliza su ventana. Si VS Code no está instalado, usa la app por defecto.
+pub fn open_in_code(root: Option<&Path>, file: &Path) {
+    let root = root.map(Path::to_path_buf).or_else(|| crate::git::repo_root(file.parent().unwrap_or(file)));
+    if let Some(code) = code_cli() {
+        let mut cmd = std::process::Command::new(code);
+        if let Some(r) = &root {
+            cmd.arg(r);
+        }
+        cmd.arg("-g").arg(file);
+        if cmd.spawn().is_ok() {
+            return;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        cmd.args(["-a", "Visual Studio Code"]);
+        if let Some(r) = &root {
+            cmd.arg(r);
+        }
+        if cmd.arg(file).status().is_ok_and(|s| s.success()) {
+            return;
+        }
+    }
+    open_external(file);
 }
 
 // ==========================================================================================
@@ -833,10 +883,10 @@ impl Editor {
                     self.open(p);
                 }
             }
-            if let Some(p) = &self.path {
-                if ui.small_button("Abrir externo").clicked() {
-                    open_external(p);
-                }
+            if let Some(p) = &self.path
+                && ui.small_button("Abrir en VS Code").on_hover_text("Abre el proyecto en VS Code con este archivo").clicked()
+            {
+                open_in_code(None, p);
             }
         });
         if let Some(p) = &self.path {
