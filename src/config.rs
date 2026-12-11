@@ -56,6 +56,8 @@ pub struct SavedTab {
     pub worktrees: Vec<WorktreeInfo>,
     #[serde(default)]
     pub show_changes: bool,
+    #[serde(default)]
+    pub show_files: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -104,6 +106,7 @@ pub struct Config {
     pub restore_session: bool,
     pub session: Vec<SavedTab>,
     pub changes_panel_width: f32,
+    pub explorer_width: f32,
     pub show_changes_panel: bool,
 }
 
@@ -176,6 +179,7 @@ impl Default for Config {
             restore_session: true,
             session: vec![],
             changes_panel_width: 560.0,
+            explorer_width: 260.0,
             show_changes_panel: false,
         }
     }

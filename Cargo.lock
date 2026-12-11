@@ -1977,6 +1977,7 @@ dependencies = [
  "dirs",
  "eframe",
  "egui_extras",
+ "image",
  "portable-pty",
  "regex",
  "rfd",

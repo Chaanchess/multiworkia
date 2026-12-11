@@ -38,6 +38,8 @@ pub struct Shared {
     burst_start_ms: AtomicU64,
     /// ms desde `start` del último cambio de tamaño (el programa se redibuja entero).
     last_resize_ms: AtomicU64,
+    /// ms desde `start` de la última vez que el usuario pulsó Enter.
+    last_enter_ms: AtomicU64,
 }
 
 impl Shared {
@@ -89,8 +91,18 @@ impl Shared {
         }
     }
 
-    fn mark_input(&self) {
-        self.last_input_ms.store(self.now_ms(), Ordering::Relaxed);
+    fn mark_input(&self, bytes: &[u8]) {
+        let now = self.now_ms();
+        self.last_input_ms.store(now, Ordering::Relaxed);
+        if bytes.contains(&b'\r') {
+            self.last_enter_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// Tiempo desde el último Enter (para refrescar la rama justo tras un `git checkout`).
+    pub fn since_enter(&self) -> Duration {
+        let e = self.last_enter_ms.load(Ordering::Relaxed);
+        if e == 0 { Duration::from_secs(3600) } else { Duration::from_millis(self.now_ms().saturating_sub(e)) }
     }
 }
 
@@ -286,6 +298,7 @@ impl TermSession {
             last_input_ms: AtomicU64::new(0),
             burst_start_ms: AtomicU64::new(0),
             last_resize_ms: AtomicU64::new(0),
+            last_enter_ms: AtomicU64::new(0),
         });
 
         let config = Config { scrolling_history: 20_000, ..Config::default() };
@@ -349,7 +362,7 @@ impl TermSession {
 
     /// Envía bytes tecleados por el usuario.
     pub fn input(&self, bytes: &[u8]) {
-        self.shared.mark_input();
+        self.shared.mark_input(bytes);
         // Si el usuario estaba viendo el historial, volvemos al final.
         {
             let mut t = self.term.lock();
@@ -428,6 +441,21 @@ impl TermSession {
 
     pub fn pid(&self) -> Option<u32> {
         self.child.process_id()
+    }
+
+    /// ¿Hay un programa (claude, copilot, vim…) en primer plano en lugar del propio shell?
+    pub fn foreground_is_program(&self) -> bool {
+        #[cfg(unix)]
+        {
+            match (self.master.process_group_leader(), self.pid()) {
+                (Some(fg), Some(shell)) => fg as u32 != shell,
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     /// Termina las actualizaciones sincronizadas (DEC 2026) que hayan caducado.

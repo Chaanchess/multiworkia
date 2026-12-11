@@ -209,6 +209,17 @@ pub fn show(ui: &mut egui::Ui, session: &mut TermSession, state: &mut ViewState,
                     skip_next_text = false;
                     session.paste(&text);
                 }
+                // ⌘V con una imagen (sin texto) en el portapapeles.
+                egui::Event::PasteImage(image) => {
+                    skip_next_text = false;
+                    if session.foreground_is_program() {
+                        // Claude Code y Copilot CLI leen la imagen del portapapeles con Ctrl+V.
+                        session.input(&[0x16]);
+                    } else if let Some(path) = save_pasted_image(&image) {
+                        // En el shell: guardamos la imagen y pegamos su ruta.
+                        session.paste(&format!("{} ", crate::app::shell_quote(&path)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -377,4 +388,16 @@ pub fn show(ui: &mut egui::Ui, session: &mut TermSession, state: &mut ViewState,
     drop(t);
 
     response
+}
+
+/// Guarda una imagen pegada como PNG en la caché de la app y devuelve su ruta.
+fn save_pasted_image(image: &egui::ColorImage) -> Option<std::path::PathBuf> {
+    let dir = dirs::cache_dir()?.join("multiworkia").join("pegados");
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let path = dir.join(format!("imagen-{stamp}.png"));
+    let [w, h] = image.resolution();
+    let rgba: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    image::save_buffer(&path, &rgba, w as u32, h as u32, image::ColorType::Rgba8).ok()?;
+    Some(path)
 }

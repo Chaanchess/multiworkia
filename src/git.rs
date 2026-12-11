@@ -67,10 +67,31 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"]).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir())
 }
 
+/// Rama actual. Funciona también en ramas recién creadas sin commits; en "detached HEAD"
+/// devuelve `HEAD@<sha corto>`.
 pub fn branch(root: &Path) -> Option<String> {
-    let b = git(root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
-    let b = b.trim().to_string();
-    (!b.is_empty()).then_some(b)
+    if let Ok(b) = git(root, &["symbolic-ref", "--short", "-q", "HEAD"]) {
+        let b = b.trim().to_string();
+        if !b.is_empty() {
+            return Some(b);
+        }
+    }
+    let sha = git(root, &["rev-parse", "--short", "HEAD"]).ok()?;
+    let sha = sha.trim();
+    (!sha.is_empty()).then(|| format!("HEAD@{sha}"))
+}
+
+/// Rama remota que sigue la rama actual y commits por delante/detrás de ella.
+/// `None` si la rama solo existe en local (no se ha subido / no tiene upstream).
+pub fn upstream(root: &Path) -> Option<(String, usize, usize)> {
+    let up = git(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).ok()?;
+    let up = up.trim().to_string();
+    if up.is_empty() {
+        return None;
+    }
+    let counts = git(root, &["rev-list", "--left-right", "--count", "HEAD...@{u}"]).unwrap_or_default();
+    let mut it = counts.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(0));
+    Some((up, it.next().unwrap_or(0), it.next().unwrap_or(0)))
 }
 
 fn has_head(root: &Path) -> bool {
@@ -216,6 +237,8 @@ pub struct GitSummary {
     pub branch: Option<String>,
     pub changes: usize,
     pub is_repo: bool,
+    /// Rama remota seguida y commits por subir (↑) / por bajar (↓). None = solo local.
+    pub upstream: Option<(String, usize, usize)>,
 }
 
 pub fn summary(dirs: &[PathBuf]) -> GitSummary {
@@ -228,6 +251,7 @@ pub fn summary(dirs: &[PathBuf]) -> GitSummary {
         }
         if i == 0 {
             out.branch = branch(&root);
+            out.upstream = upstream(&root);
             out.is_repo = true;
         }
         out.changes += status(&root).map(|v| v.len()).unwrap_or(0);
@@ -575,6 +599,35 @@ mod tests {
         assert!(s.is_repo);
         assert_eq!(s.changes, 3);
         assert_eq!(summary(&[std::env::temp_dir()]).branch, None);
+    }
+
+    #[test]
+    fn branch_local_unborn_detached_and_upstream() {
+        let repo = temp_repo("ramas-locales");
+        sh(&repo, &["checkout", "-q", "-b", "feature/solo-local"]);
+        let s = summary(&[repo.clone()]);
+        assert_eq!(s.branch.as_deref(), Some("feature/solo-local"));
+        assert_eq!(s.upstream, None, "sin upstream = solo local");
+        // Rama sin commits en un repo nuevo.
+        let empty = repo.parent().unwrap().join("vacio");
+        std::fs::create_dir_all(&empty).unwrap();
+        sh(&empty, &["init", "-q", "-b", "main"]);
+        sh(&empty, &["checkout", "-q", "-b", "feature/nueva"]);
+        assert_eq!(branch(&empty).as_deref(), Some("feature/nueva"));
+        // Detached HEAD.
+        sh(&repo, &["checkout", "-q", "--detach"]);
+        assert!(branch(&repo).unwrap().starts_with("HEAD@"));
+        // Con upstream: commits por subir.
+        let origin = repo.parent().unwrap().join("origin-up.git");
+        sh(repo.parent().unwrap(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh(&repo, &["checkout", "-q", "main"]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["push", "-q", "-u", "origin", "main"]);
+        std::fs::write(repo.join("z.txt"), "z").unwrap();
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-qm", "z"]);
+        let up = upstream(&repo).unwrap();
+        assert_eq!((up.0.as_str(), up.1, up.2), ("origin/main", 1, 0));
     }
 
     #[test]

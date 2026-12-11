@@ -12,6 +12,7 @@ use eframe::egui::{
 use crate::attention::{Alert, Inputs, Patterns, TabStatus, Tracker};
 use crate::caffeine::Caffeine;
 use crate::changes::{ChangesPanel, PanelRequest};
+use crate::explorer::{Explorer, ExplorerRequest};
 use crate::config::{Agent, Config, SavedTab, Workspace, WorktreeInfo, default_approval_patterns, default_working_patterns};
 use crate::git;
 use crate::notify;
@@ -36,6 +37,8 @@ pub struct Tab {
     pub worktrees: Vec<WorktreeInfo>,
     /// Panel de cambios abierto en esta pestaña.
     pub show_changes: bool,
+    /// Árbol de ficheros abierto en esta pestaña.
+    pub show_files: bool,
     seen_since: Option<Instant>,
     /// Rama y número de cambios, actualizados en segundo plano.
     git: std::sync::Arc<std::sync::Mutex<git::GitSummary>>,
@@ -110,11 +113,37 @@ impl Tab {
         self.git.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    /// Texto de rama para mostrar ("⎇ main", o "🌿 rama" si es un worktree de la app).
+    /// Texto de rama para mostrar: "⎇ main ↑2 ↓1", "⎇ feature/x · local" (sin subir),
+    /// o "🌿 rama" si es un worktree de la app.
     pub fn branch_label(&self) -> Option<String> {
-        let b = self.git().branch?;
+        let g = self.git();
+        let b = g.branch?;
         let wt = self.worktrees.iter().any(|w| w.branch == b);
-        Some(if wt { format!("🌿 {b}") } else { format!("⎇ {b}") })
+        let mut s = if wt { format!("🌿 {b}") } else { format!("⎇ {b}") };
+        match g.upstream {
+            None if !b.starts_with("HEAD@") => s.push_str(" · local"),
+            Some((_, ahead, behind)) => {
+                if ahead > 0 {
+                    s.push_str(&format!(" ↑{ahead}"));
+                }
+                if behind > 0 {
+                    s.push_str(&format!(" ↓{behind}"));
+                }
+            }
+            _ => {}
+        }
+        Some(s)
+    }
+
+    /// Explicación para el tooltip de la rama.
+    pub fn branch_tooltip(&self) -> String {
+        let g = self.git();
+        match (&g.branch, &g.upstream) {
+            (Some(b), None) if b.starts_with("HEAD@") => "Sin rama (HEAD desacoplado)".into(),
+            (Some(_), None) => "Rama solo local: todavía no está en el remoto (git push -u origin <rama>)".into(),
+            (Some(_), Some((up, a, b))) => format!("Sigue a {up} · {a} commit(s) por subir · {b} por bajar"),
+            _ => "No es un repositorio git".into(),
+        }
     }
 
     /// Refresca rama y cambios en segundo plano cada `every`.
@@ -151,6 +180,7 @@ impl Tab {
             workspace: self.workspace.clone(),
             worktrees: self.worktrees.clone(),
             show_changes: self.show_changes,
+            show_files: self.show_files,
             resume: false,
             ..Default::default()
         }
@@ -171,6 +201,7 @@ pub struct Launch {
     pub workspace: Option<String>,
     pub worktrees: Vec<WorktreeInfo>,
     pub show_changes: bool,
+    pub show_files: bool,
     /// Usar el comando de "reanudar" del agente (al restaurar la sesión).
     pub resume: bool,
     /// Comando concreto a lanzar (en lugar del comando normal del agente).
@@ -264,6 +295,7 @@ enum Action {
     Restart(usize),
     ToggleCaffeine,
     ToggleChanges,
+    ToggleFiles,
     OpenSettings,
     NextPending,
     ClearScrollback,
@@ -295,6 +327,7 @@ pub struct App {
     next_id: u64,
     caffeine: Caffeine,
     changes: ChangesPanel,
+    explorer: Explorer,
     settings: Option<SettingsDraft>,
     renaming: Option<(u64, String)>,
     confirm_close: Option<u64>,
@@ -382,6 +415,7 @@ impl App {
             next_id: 1,
             caffeine: Caffeine::default(),
             changes: ChangesPanel::default(),
+            explorer: Explorer::default(),
             settings: None,
             renaming: None,
             confirm_close: None,
@@ -418,6 +452,7 @@ impl App {
                     workspace: saved.workspace,
                     worktrees: saved.worktrees.into_iter().filter(|w| w.path.is_dir()).collect(),
                     show_changes: saved.show_changes,
+                    show_files: saved.show_files,
                     resume: true,
                     ..Default::default()
                 });
@@ -490,6 +525,7 @@ impl App {
                     workspace: l.workspace,
                     worktrees: l.worktrees,
                     show_changes: l.show_changes,
+                    show_files: l.show_files,
                     seen_since: None,
                     git: Default::default(),
                     git_inflight: Default::default(),
@@ -648,6 +684,7 @@ impl App {
                 workspace: t.workspace.clone(),
                 worktrees: t.worktrees.clone(),
                 show_changes: t.show_changes,
+                show_files: t.show_files,
             })
             .collect();
         self.cfg.save();
@@ -666,7 +703,15 @@ impl App {
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             tab.session.tick_sync_timeout();
             tab.session.poll_cwd(Duration::from_secs(if i == self.active { 2 } else { 8 }));
-            tab.poll_git(ctx, Duration::from_secs(if i == self.active { 3 } else { 10 }));
+            // Tras pulsar Enter (p. ej. `git checkout -b …`) se refresca casi al momento.
+            let every = if i != self.active {
+                Duration::from_secs(10)
+            } else if tab.session.shared.since_enter() < Duration::from_secs(6) {
+                Duration::from_millis(700)
+            } else {
+                Duration::from_secs(3)
+            };
+            tab.poll_git(ctx, every);
             let exited = tab.session.is_exited();
             let tail = if exited { String::new() } else { tab.session.screen_tail(16) };
             let signal = self.patterns.classify(&tail);
@@ -782,6 +827,7 @@ impl App {
         on(Key::D, false, true, Action::ToggleSplit);
         on(Key::R, true, true, Action::ReviewPr);
         on(Key::E, false, true, Action::ToggleChanges);
+        on(Key::B, false, true, Action::ToggleFiles);
         on(Key::J, false, true, Action::NextPending);
         on(Key::P, false, true, Action::OpenPalette);
         on(Key::Comma, false, true, Action::OpenSettings);
@@ -994,6 +1040,11 @@ impl App {
                 }
             }
             Action::ToggleCaffeine => self.caffeine.toggle(),
+            Action::ToggleFiles => {
+                let Some(t) = self.tabs.get_mut(self.active) else { return };
+                t.show_files = !t.show_files;
+                self.focus_terminal = true;
+            }
             Action::ToggleChanges => {
                 let Some(t) = self.tabs.get_mut(self.active) else { return };
                 t.show_changes = !t.show_changes;
@@ -1258,12 +1309,20 @@ impl App {
                     self.tabs.get(self.active).map(|t| t.git().changes).unwrap_or(0)
                 };
                 let label = if n > 0 { format!("Cambios {n}") } else { "Cambios".to_string() };
+                let files_on = self.tabs.get(self.active).is_some_and(|t| t.show_files);
                 if ui
                     .selectable_label(self.changes_visible(), RichText::new(label).size(13.0))
                     .on_hover_text(format!("Panel de cambios, diff y editor ({})", kbd(Key::E, false)))
                     .clicked()
                 {
                     self.pending_actions.push(Action::ToggleChanges);
+                }
+                if ui
+                    .selectable_label(files_on, RichText::new("Archivos").size(13.0))
+                    .on_hover_text(format!("Árbol de ficheros del proyecto ({})", kbd(Key::B, false)))
+                    .clicked()
+                {
+                    self.pending_actions.push(Action::ToggleFiles);
                 }
                 let active = self.caffeine.is_active();
                 let tip = if active {
@@ -1409,7 +1468,7 @@ impl App {
                 }
                 ui.label(RichText::new(display_dir(&tab.dir())).size(12.0).color(theme::MUTED).monospace());
                 if let Some(b) = tab.branch_label() {
-                    ui.label(RichText::new(b).size(12.5).strong().color(theme::ACCENT));
+                    ui.label(RichText::new(b).size(12.5).strong().color(theme::ACCENT)).on_hover_text(tab.branch_tooltip());
                 }
                 let (c, r) = tab.session.size();
                 ui.label(RichText::new(format!("{c}×{r}")).size(11.0).color(theme::STATUS_IDLE));
@@ -1465,8 +1524,11 @@ impl App {
 
         // Tamaño de cada pestaña: las visibles, el de su panel; las demás, el de la vista normal
         // (contando si tienen su propio panel de cambios abierto). Así no se reorganizan al mirarlas.
-        let active_panel = self.tabs[self.active].show_changes;
-        let panel_w = self.cfg.changes_panel_width + 1.0;
+        let side_w = |t: &Tab, cfg: &Config| {
+            (if t.show_changes { cfg.changes_panel_width + 1.0 } else { 0.0 })
+                + (if t.show_files { cfg.explorer_width + 1.0 } else { 0.0 })
+        };
+        let active_side = side_w(&self.tabs[self.active], &self.cfg);
         let (gc, gr, _) = view::grid_for(&ctx, full, self.cfg.font_size);
         self.grid = Some((gc, gr));
         for (i, t) in self.tabs.iter_mut().enumerate() {
@@ -1474,8 +1536,9 @@ impl App {
                 Some((_, r)) => body(*r),
                 None => {
                     let mut r = full;
-                    if t.show_changes != active_panel {
-                        r.max.x += if active_panel { panel_w } else { -panel_w };
+                    r.max.x += active_side - side_w(t, &self.cfg);
+                    if r.width() < 200.0 {
+                        r.max.x = r.min.x + 200.0;
                     }
                     r
                 }
@@ -2416,6 +2479,7 @@ impl App {
             Action::ToggleCaffeine,
         ));
         v.push(("Mostrar/ocultar panel de cambios".into(), Action::ToggleChanges));
+        v.push(("Mostrar/ocultar árbol de ficheros".into(), Action::ToggleFiles));
         v.push(("Limpiar historial de la terminal".into(), Action::ClearScrollback));
         if !self.tabs.is_empty() {
             v.push(("Renombrar pestaña actual".into(), Action::StartRename(self.active)));
@@ -2740,6 +2804,39 @@ impl eframe::App for App {
             .get(self.active)
             .map(|t| (t.all_dirs(), t.worktrees.clone()))
             .unwrap_or_default();
+        let files_visible = self.tabs.get(self.active).is_some_and(|t| t.show_files);
+        self.explorer.sync(&ctx, &dirs, files_visible);
+        if files_visible {
+            let mut open = true;
+            let max_w = (ctx.content_rect().width() * 0.45).max(220.0);
+            let resp = egui::Panel::left("explorer")
+                .resizable(true)
+                .default_size(self.cfg.explorer_width.clamp(180.0, max_w))
+                .min_size(180.0)
+                .max_size(max_w)
+                .frame(egui::Frame::new().fill(theme::PANEL_BG).inner_margin(8).stroke(Stroke::new(1.0, theme::BORDER)))
+                .show(ui, |ui| self.explorer.ui(ui, &mut open));
+            self.cfg.explorer_width = resp.response.rect.width();
+            if !open {
+                self.pending_actions.push(Action::ToggleFiles);
+            }
+        }
+        for r in std::mem::take(&mut self.explorer.requests) {
+            match r {
+                ExplorerRequest::Open(path) => {
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        t.show_changes = true;
+                    }
+                    self.changes.open_in_editor(path);
+                }
+                ExplorerRequest::Mention(text) => {
+                    if let Some(t) = self.tabs.get(self.active) {
+                        t.session.paste(&text);
+                    }
+                    self.focus_terminal = true;
+                }
+            }
+        }
         let visible = self.changes_visible();
         self.changes.sync(&ctx, dirs, worktrees, visible);
         if visible {

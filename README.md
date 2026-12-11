@@ -5,6 +5,9 @@ Terminal con pestañas escrita en Rust para tener **varias sesiones de Claude Co
 ## Qué hace
 
 - **Pestañas** con una terminal real cada una (motor de Alacritty), colores, historial, selección y copiar/pegar.
+- **Pegar imágenes** (⌘V o Ctrl+V): dentro de Claude o Copilot la imagen llega al agente como adjunto; en la shell se guarda en `~/Library/Caches/multiworkia/pegados/` y se pega su ruta.
+- **Rama siempre visible** en la pestaña y en la barra de estado: `· local` si aún no está en el remoto, `↑N ↓N` con los commits por subir y por bajar. Se actualiza en menos de un segundo tras un `git checkout -b`.
+- **Árbol de ficheros** (⌘B) del proyecto de la pestaña, con colores de git y búsqueda por nombre. Clic: abre en el editor; doble clic: VS Code; clic derecho: mencionar `@archivo` al agente, Finder o copiar ruta.
 - **Espacios de trabajo**: agrupa varias carpetas (por ejemplo app + backend + librería). El agente arranca en la principal y recibe acceso a las demás con `--add-dir`. También puedes añadir una carpeta a una sesión abierta (clic derecho en la pestaña → *Añadir carpeta a esta sesión…*).
 - **Worktrees por sesión** 🌿: abre un agente en una rama y una copia de trabajo aparte (en `<repo>-worktrees/` junto al repo), también para todos los repos de un espacio a la vez. Al terminar: **Fusionar en la rama base** o **Eliminar worktree** (con o sin la rama).
 - **Avisos** cuando una pestaña **termina** o **necesita tu aprobación**: icono en la pestaña, notificación de macOS con sonido, rebote del Dock, aviso en la app y contador en el título.
@@ -43,6 +46,7 @@ Recomendado: `brew install terminal-notifier`, para que al pulsar un aviso se ab
 | ⌘1…⌘8, ⌘9 | Ir a la pestaña N / a la última |
 | ⌘⇧] / ⌘⇧[ , Ctrl+Tab | Pestaña siguiente / anterior |
 | **⌘J** | **Saltar a la siguiente pestaña que te necesita** |
+| ⌘B | Árbol de ficheros del proyecto de la pestaña actual |
 | ⌘E | Panel de cambios, commits y editor de la pestaña actual (cada pestaña recuerda el suyo) |
 | ⌘P | Paleta: pestañas, proyectos, espacios, worktrees y acciones |
 | ⌘K | Limpiar el historial de la terminal |

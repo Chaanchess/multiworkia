@@ -5,6 +5,7 @@ mod attention;
 mod caffeine;
 mod changes;
 mod config;
+mod explorer;
 mod git;
 mod notify;
 mod pr;
