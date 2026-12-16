@@ -61,10 +61,14 @@ pub struct ReviewTab {
 struct Handoff {
     pr: PrRef,
     repo_root: PathBuf,
+    /// Comentarios adicionales para la revisión, que se pasan a Copilot en el relevo.
+    notes: String,
 }
 
 struct PrDialog {
     url: String,
+    /// Comentarios adicionales para el agente revisor.
+    notes: String,
     pr: Option<PrRef>,
     searched: Option<PrRef>,
     search_job: Option<git::Job<Vec<PathBuf>>>,
@@ -2136,6 +2140,7 @@ impl App {
         }
         self.pr_dialog = Some(PrDialog {
             url,
+            notes: String::new(),
             pr: None,
             searched: None,
             search_job: None,
@@ -2180,6 +2185,9 @@ impl App {
         let mut close = false;
         let mut start = false;
         let mut clone_repo = false;
+        // ⌘Intro empieza la revisión desde cualquier campo (se lee antes de que el campo de
+        // comentarios, que es multilínea, se quede con la tecla).
+        let cmd_enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
         egui::Modal::new(egui::Id::unique("pr_dialog")).show(ctx, |ui| {
             ui.set_width(560.0);
             ui.label(RichText::new("🔍 Revisar pull request").strong().size(16.0));
@@ -2268,7 +2276,7 @@ impl App {
                             RichText::new(format!(
                                 "{} se abrirá en el proyecto y lanzará  {}",
                                 self.cfg.review_agent,
-                                pr::skill_invocation(&self.cfg.review_command_template, &skill_name, &p)
+                                pr::review_prompt(&self.cfg.review_command_template, &skill_name, &p, &d.notes)
                             ))
                             .color(theme::MUTED)
                             .size(12.5),
@@ -2292,7 +2300,7 @@ impl App {
                                  de Angular y su lógica. Cuando termine, {} lanzará {}.",
                                 self.cfg.bootstrap_agent,
                                 self.cfg.review_agent,
-                                pr::skill_invocation(&self.cfg.review_command_template, &skill_name, &p)
+                                pr::review_prompt(&self.cfg.review_command_template, &skill_name, &p, &d.notes)
                             ))
                             .color(theme::MUTED)
                             .size(12.5),
@@ -2300,13 +2308,32 @@ impl App {
                     }
                 }
             }
+            ui.add_space(8.0);
+            ui.label("Comentarios adicionales (opcional)");
+            let notes_resp = ui.add(
+                egui::TextEdit::multiline(&mut d.notes)
+                    .hint_text("p. ej. Es la segunda revisión de esta PR: revisa solo los commits nuevos")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Se añaden a la llamada a la skill. Desde este campo, {} empieza la revisión.",
+                    if cfg!(target_os = "macos") { "⌘Intro" } else { "Ctrl+Intro" }
+                ))
+                    .color(theme::MUTED)
+                    .size(11.5),
+            );
             if let Some(e) = &d.error {
                 ui.colored_label(theme::STATUS_EXITED, e);
             }
             ui.add_space(6.0);
+            // En el campo de comentarios, Intro hace salto de línea y ⌘Intro empieza la revisión.
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            let enter_starts = cmd_enter || (enter && !notes_resp.has_focus());
             ui.horizontal(|ui| {
                 if ui.add_enabled(d.repo.is_some(), egui::Button::new(RichText::new("Empezar revisión").strong())).clicked()
-                    || (d.repo.is_some() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    || (d.repo.is_some() && enter_starts)
                 {
                     start = true;
                 }
@@ -2331,9 +2358,10 @@ impl App {
             d.error = Some("Clonando en una pestaña nueva. Cuando termine, pulsa «Buscar otra vez».".into());
         }
         if start && let (Some(p), Some(repo)) = (d.pr.clone(), d.repo.clone()) {
+            let notes = d.notes.trim().to_string();
             match d.skill {
-                Some(_) => self.launch_copilot_review(ctx, &p, &repo),
-                None => self.launch_bootstrap(ctx, &p, &repo),
+                Some(_) => self.launch_copilot_review(ctx, &p, &repo, &notes),
+                None => self.launch_bootstrap(ctx, &p, &repo, &notes),
             }
             return; // diálogo cerrado
         }
@@ -2341,7 +2369,7 @@ impl App {
     }
 
     /// Copilot en el proyecto, lanzando la skill de revisión con el ID de la PR.
-    fn launch_copilot_review(&mut self, ctx: &egui::Context, p: &PrRef, repo: &std::path::Path) {
+    fn launch_copilot_review(&mut self, ctx: &egui::Context, p: &PrRef, repo: &std::path::Path, notes: &str) {
         let copilot = self.agent_cmd_or(&self.cfg.review_agent.clone(), "copilot");
         let skill = self.cfg.review_skill.trim().to_string();
         self.spawn(ctx, Launch {
@@ -2349,14 +2377,14 @@ impl App {
             agent: self.agent(&self.cfg.review_agent).map(|a| a.name.clone()),
             title: Some(format!("PR #{} · {}", p.id, p.repo)),
             command: Some(format!("{copilot} -i \"$MULTIWORKIA_PROMPT\"")),
-            env: vec![("MULTIWORKIA_PROMPT".to_string(), pr::skill_invocation(&self.cfg.review_command_template, &skill, p))],
+            env: vec![("MULTIWORKIA_PROMPT".to_string(), pr::review_prompt(&self.cfg.review_command_template, &skill, p, notes))],
             review: Some(ReviewTab { pr: p.clone() }),
             ..Default::default()
         });
     }
 
     /// Claude crea la arquitectura de Copilot (con la skill de revisión) y luego se pasa a Copilot.
-    fn launch_bootstrap(&mut self, ctx: &egui::Context, p: &PrRef, repo: &std::path::Path) {
+    fn launch_bootstrap(&mut self, ctx: &egui::Context, p: &PrRef, repo: &std::path::Path, notes: &str) {
         let claude = self.agent_cmd_or(&self.cfg.bootstrap_agent.clone(), "claude");
         let reference = Some(self.cfg.review_reference_repo.clone()).filter(|r| r.is_dir() && r != repo);
         let mut cmd = claude;
@@ -2372,7 +2400,7 @@ impl App {
             title: Some(format!("Arquitectura Copilot · {}", p.repo)),
             command: Some(cmd),
             env: vec![("MULTIWORKIA_PROMPT".to_string(), prompt)],
-            handoff: Some(Handoff { pr: p.clone(), repo_root: repo.to_path_buf() }),
+            handoff: Some(Handoff { pr: p.clone(), repo_root: repo.to_path_buf(), notes: notes.to_string() }),
             ..Default::default()
         });
     }
@@ -2380,7 +2408,7 @@ impl App {
     /// Relevo Claude → Copilot: cuando existe la skill y Claude ha terminado. Se llama desde `tick`.
     fn check_reviews(&mut self, ctx: &egui::Context, now: Instant) {
         let skill = self.cfg.review_skill.trim().to_string();
-        let mut launches: Vec<(PrRef, PathBuf)> = vec![];
+        let mut launches: Vec<(PrRef, PathBuf, String)> = vec![];
         let mut notes: Vec<(u64, String, String)> = vec![];
         for t in &mut self.tabs {
             if let Some(h) = &t.handoff
@@ -2390,7 +2418,7 @@ impl App {
                 let settled = matches!(t.tracker.status, TabStatus::Done | TabStatus::Idle)
                     && t.session.shared.since_last_output() > Duration::from_secs(3);
                 if settled && pr::find_review_skill(&h.repo_root, &skill).is_some() {
-                    launches.push((h.pr.clone(), h.repo_root.clone()));
+                    launches.push((h.pr.clone(), h.repo_root.clone(), h.notes.clone()));
                     notes.push((
                         t.id,
                         format!("Skill «{skill}» creada"),
@@ -2401,8 +2429,8 @@ impl App {
             }
         }
         let keep = self.tabs.get(self.active).map(|t| t.id);
-        for (p, repo) in launches {
-            self.launch_copilot_review(ctx, &p, &repo);
+        for (p, repo, notes) in launches {
+            self.launch_copilot_review(ctx, &p, &repo, &notes);
         }
         if let Some(id) = keep {
             self.active = self.tabs.iter().position(|t| t.id == id).unwrap_or(self.active);

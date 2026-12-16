@@ -63,9 +63,10 @@ Arrastra una pestaña para cambiarla de sitio (o clic derecho → ◀ Mover / Mo
 2. Pega la URL de la PR (Bitbucket, GitHub, GitLab o Azure DevOps). MultiWorkIA saca repo e ID y busca tu clon local en las carpetas de proyectos (por defecto `~/proyectos`). Si no lo encuentra, puedes elegir la carpeta o clonarlo.
 3. **Si el proyecto tiene la skill `review-pr-bb`** (`.github/skills/review-pr-bb/SKILL.md`), abre Copilot en el proyecto y lanza `/review-pr-bb <ID>`, igual que lo harías a mano.
 4. **Si no la tiene**, Claude crea la arquitectura de Copilot del proyecto (agentes, instructions, skills… incluida `review-pr-bb`) tomando como referencia `~/proyectos/sca-asyb-uxui` (al que se le da acceso con `--add-dir`), pero adaptada a la versión de Angular y la lógica de ese proyecto. Cuando la skill existe y Claude ha terminado, MultiWorkIA abre Copilot con `/review-pr-bb <ID>` automáticamente. Los archivos creados quedan sin commit para que los revises.
-5. El informe local antes de comentar y la confirmación antes de publicar los gestiona la propia skill.
+5. **Comentarios adicionales** (opcional): lo que escribas en ese campo se añade a la llamada a la skill, por ejemplo `/review-pr-bb 345 Comentarios adicionales: es la segunda revisión, revisa solo los commits nuevos`. También llega a Copilot cuando la revisión pasa antes por Claude. Intro hace salto de línea dentro del campo y ⌘Intro empieza la revisión.
+6. El informe local antes de comentar y la confirmación antes de publicar los gestiona la propia skill.
 
-En *Ajustes* puedes cambiar el nombre de la skill, el proyecto de referencia, las carpetas donde buscar repos y el texto que se envía a Copilot (`/{skill} {id}` por defecto; admite `{skill}`, `{id}` y `{url}`). Clic derecho en la pestaña de revisión → *Abrir la PR en el navegador*.
+En *Ajustes* puedes cambiar el nombre de la skill, el proyecto de referencia, las carpetas donde buscar repos y el texto que se envía a Copilot (`/{skill} {id}` por defecto; admite `{skill}`, `{id}`, `{url}` y `{notes}` para colocar los comentarios adicionales; si no pones `{notes}`, van al final). Clic derecho en la pestaña de revisión → *Abrir la PR en el navegador*.
 
 ## Espacios de trabajo y worktrees
 

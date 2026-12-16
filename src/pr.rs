@@ -207,9 +207,22 @@ pub fn find_review_skill(root: &Path, skill: &str) -> Option<PathBuf> {
 
 /// Lo que se le escribe a Copilot: la skill con el ID de la PR (como lo harías a mano).
 /// `template` admite {skill}, {id} y {url}; vacío = "/{skill} {id}".
-pub fn skill_invocation(template: &str, skill: &str, pr: &PrRef) -> String {
+/// Lo que se le pasa al agente revisor: la invocación de la skill más los comentarios adicionales
+/// del usuario («es la segunda revisión, mira solo los commits nuevos»…). Va en una sola línea para
+/// que los comentarios lleguen como argumentos de la skill. Si la plantilla tiene `{notes}`, se
+/// ponen ahí; si no, al final.
+pub fn review_prompt(template: &str, skill: &str, pr: &PrRef, notes: &str) -> String {
     let t = if template.trim().is_empty() { "/{skill} {id}" } else { template.trim() };
-    t.replace("{skill}", skill).replace("{id}", &pr.id.to_string()).replace("{url}", &pr.url)
+    let notes = notes.split_whitespace().collect::<Vec<_>>().join(" ");
+    let extra = if notes.is_empty() { String::new() } else { format!("Comentarios adicionales: {notes}") };
+    let base = t.replace("{skill}", skill).replace("{id}", &pr.id.to_string()).replace("{url}", &pr.url);
+    if base.contains("{notes}") {
+        base.replace("{notes}", &extra).trim().to_string()
+    } else if extra.is_empty() {
+        base
+    } else {
+        format!("{base} {extra}")
+    }
 }
 
 /// Instrucción para que Claude cree la arquitectura de Copilot del proyecto.
@@ -299,9 +312,18 @@ mod tests {
         assert!(find_review_skill(&dir, "review-pr-bb").is_some());
 
         let pr = parse_pr_url("https://bitbucket.org/garaje/app/pull-requests/345").unwrap();
-        assert_eq!(skill_invocation("", "review-pr-bb", &pr), "/review-pr-bb 345");
+        assert_eq!(review_prompt("", "review-pr-bb", &pr, ""), "/review-pr-bb 345");
         assert_eq!(
-            skill_invocation("Usa la skill {skill} para revisar la PR {id} ({url})", "review-pr-bb", &pr),
+            review_prompt("", "review-pr-bb", &pr, "  Segunda revisión:\n revisa solo\tlos commits nuevos "),
+            "/review-pr-bb 345 Comentarios adicionales: Segunda revisión: revisa solo los commits nuevos"
+        );
+        assert_eq!(review_prompt("", "review-pr-bb", &pr, " \n "), "/review-pr-bb 345");
+        assert_eq!(
+            review_prompt("/{skill} {id} {notes} (desde MultiWorkIA)", "review-pr-bb", &pr, "ojo al login"),
+            "/review-pr-bb 345 Comentarios adicionales: ojo al login (desde MultiWorkIA)"
+        );
+        assert_eq!(
+            review_prompt("Usa la skill {skill} para revisar la PR {id} ({url})", "review-pr-bb", &pr, ""),
             "Usa la skill review-pr-bb para revisar la PR 345 (https://bitbucket.org/garaje/app/pull-requests/345)"
         );
         let p = bootstrap_prompt(&pr, "review-pr-bb", Some(Path::new("/Users/f/proyectos/sca-asyb-uxui")));
